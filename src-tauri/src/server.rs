@@ -1287,11 +1287,31 @@ fn parse_remote_session_event_kind(value: &str) -> Option<sessions::SessionEvent
         "asst_text" => Some(sessions::SessionEventKind::AsstText),
         "asst_thinking" => Some(sessions::SessionEventKind::AsstThinking),
         "asst_tool_use" => Some(sessions::SessionEventKind::AsstToolUse),
+        "asst_human_wait" => Some(sessions::SessionEventKind::AsstHumanWait),
+        "asst_agent_wait" => Some(sessions::SessionEventKind::AsstAgentWait),
         _ => None,
     }
 }
 
+/// Declared or inferred runtime kinds, with a tool use narrowed by the
+/// message's own tool names so a pushed wait on a human or sub-agent folds
+/// exactly like the retained transcript that later replaces it.
 fn remote_session_event_kinds(
+    provider: IntegrationProvider,
+    message: &SessionMessagePayload,
+) -> Result<Vec<sessions::SessionEventKind>, String> {
+    let tool_kind =
+        sessions::SessionEventKind::for_tool_calls(message.tools_used.iter().map(String::as_str));
+    Ok(declared_remote_session_event_kinds(provider, message)?
+        .into_iter()
+        .map(|kind| match (kind, tool_kind) {
+            (sessions::SessionEventKind::AsstToolUse, Some(tool_kind)) => tool_kind,
+            (kind, _) => kind,
+        })
+        .collect())
+}
+
+fn declared_remote_session_event_kinds(
     provider: IntegrationProvider,
     message: &SessionMessagePayload,
 ) -> Result<Vec<sessions::SessionEventKind>, String> {
@@ -1339,9 +1359,15 @@ fn remote_session_event_kinds(
     for value in &message.event_kinds {
         let kind = parse_remote_session_event_kind(value)
             .ok_or_else(|| "Invalid message runtime event kind".to_string())?;
+        // Waits are tool uses for ordering: they share the final slot.
+        let ordered_kind = match kind {
+            sessions::SessionEventKind::AsstHumanWait
+            | sessions::SessionEventKind::AsstAgentWait => sessions::SessionEventKind::AsstToolUse,
+            kind => kind,
+        };
         let position = canonical_order
             .iter()
-            .position(|candidate| *candidate == kind)
+            .position(|candidate| *candidate == ordered_kind)
             .ok_or_else(|| "Message runtime event kind does not match role".to_string())?;
         if prior_position.is_some_and(|prior| position <= prior) {
             return Err("Message runtime event kinds are not canonically ordered".to_string());

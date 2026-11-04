@@ -337,6 +337,64 @@ pub(crate) fn parse_pi_session_file(
     parse_pi_session_jsonl(&contents)
 }
 
+/// Parent session id of a pi-subagents child transcript, or `None` for an
+/// independent session.
+///
+/// pi-subagents writes each child run as
+/// `<timestamp>_<parent-uuid>/<run-id>/run-N/session.jsonl` beside the
+/// parent's own transcript. That directory edge, not timing, cwd, filenames,
+/// or models, is the parent link; every other shape stays a flat session.
+/// The live tracker and retained analytics share this one rule.
+pub(crate) fn pi_subagent_parent_session_id(path: &Path) -> Option<&str> {
+    let run_dir = path.parent()?;
+    let run_index = run_dir.file_name()?.to_str()?.strip_prefix("run-")?;
+    if run_index.is_empty()
+        || !run_index.bytes().all(|byte| byte.is_ascii_digit())
+        || path.file_name().is_none_or(|name| name != "session.jsonl")
+    {
+        return None;
+    }
+    let run_id = run_dir.parent()?.file_name()?.to_str()?;
+    if run_id.trim().is_empty() || run_id.chars().any(char::is_control) {
+        return None;
+    }
+    let parent_dir = run_dir.parent()?.parent()?.file_name()?.to_str()?;
+    let (timestamp, parent_session_id) = parent_dir.rsplit_once('_')?;
+    (pi_runtime_timestamp(timestamp) && pi_session_uuid(parent_session_id))
+        .then_some(parent_session_id)
+}
+
+/// Pi's runtime directory timestamp is fixed-width UTC with millisecond
+/// precision, distinct from arbitrary directory names.
+fn pi_runtime_timestamp(value: &str) -> bool {
+    value.len() == 24
+        && value.as_bytes()[4] == b'-'
+        && value.as_bytes()[7] == b'-'
+        && value.as_bytes()[10] == b'T'
+        && value.as_bytes()[13] == b'-'
+        && value.as_bytes()[16] == b'-'
+        && value.as_bytes()[19] == b'-'
+        && value.as_bytes()[23] == b'Z'
+        && value
+            .bytes()
+            .enumerate()
+            .filter(|(index, _)| ![4, 7, 10, 13, 16, 19, 23].contains(index))
+            .all(|(_, byte)| byte.is_ascii_digit())
+}
+
+/// Pi session ids in tree parent directories are UUIDs, not arbitrary names.
+fn pi_session_uuid(value: &str) -> bool {
+    value.len() == 36
+        && [8, 13, 18, 23]
+            .iter()
+            .all(|index| value.as_bytes()[*index] == b'-')
+        && value
+            .bytes()
+            .enumerate()
+            .filter(|(index, _)| ![8, 13, 18, 23].contains(index))
+            .all(|(_, byte)| byte.is_ascii_hexdigit())
+}
+
 pub(crate) fn read_pi_session_header(path: &Path) -> Option<PiSessionHeader> {
     let mut line = String::new();
     BufReader::new(File::open(path).ok()?)

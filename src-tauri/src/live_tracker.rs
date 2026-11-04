@@ -1902,26 +1902,11 @@ fn claude_session_file(path: &Path) -> Option<(String, FileRole)> {
     ))
 }
 
-/// Runtime-owned Pi tree evidence, not a relationship inferred by Quill.
-///
-/// Pi writes nested child sessions as
-/// `<timestamp>_<parent>/<run-id>/run-N/session.jsonl`. The parent directory,
-/// not timing, cwd, filenames, or models, is the direct edge. Everything
-/// outside that exact runtime shape stays an independent flat session.
+/// Runtime-owned Pi tree evidence, not a relationship inferred by Quill; see
+/// [`crate::pi_session::pi_subagent_parent_session_id`].
 fn pi_path_lineage(path: &Path) -> Option<PiLineage> {
-    let run_dir = path.parent()?;
-    let run_index = run_dir.file_name()?.to_str()?.strip_prefix("run-")?;
-    if run_index.is_empty()
-        || !run_index.bytes().all(|byte| byte.is_ascii_digit())
-        || path.file_name().is_none_or(|name| name != "session.jsonl")
-    {
-        return None;
-    }
-    observed_name(run_dir.parent()?.file_name()?.to_str()?)?;
-    let parent_dir = run_dir.parent()?.parent()?.file_name()?.to_str()?;
-    let (timestamp, parent_session_id) = parent_dir.rsplit_once('_')?;
-    pi_runtime_timestamp(timestamp)?;
-    pi_session_uuid(parent_session_id)?;
+    let parent_session_id = crate::pi_session::pi_subagent_parent_session_id(path)?;
+    observed_name(path.parent()?.parent()?.file_name()?.to_str()?)?;
     Some(PiLineage::Agent {
         parent_session_id: parent_session_id.to_owned(),
     })
@@ -1931,39 +1916,6 @@ fn pi_path_lineage(path: &Path) -> Option<PiLineage> {
 fn pi_path_run_id(path: &Path) -> Option<String> {
     pi_path_lineage(path)?;
     observed_name(path.parent()?.parent()?.file_name()?.to_str()?)
-}
-
-/// Pi's runtime directory timestamp is fixed-width UTC with millisecond
-/// precision, distinct from arbitrary directory names.
-fn pi_runtime_timestamp(value: &str) -> Option<()> {
-    (value.len() == 24
-        && value.as_bytes()[4] == b'-'
-        && value.as_bytes()[7] == b'-'
-        && value.as_bytes()[10] == b'T'
-        && value.as_bytes()[13] == b'-'
-        && value.as_bytes()[16] == b'-'
-        && value.as_bytes()[19] == b'-'
-        && value.as_bytes()[23] == b'Z'
-        && value
-            .bytes()
-            .enumerate()
-            .filter(|(index, _)| ![4, 7, 10, 13, 16, 19, 23].contains(index))
-            .all(|(_, byte)| byte.is_ascii_digit()))
-    .then_some(())
-}
-
-/// Pi session ids in tree parent directories are UUIDs, not arbitrary names.
-fn pi_session_uuid(value: &str) -> Option<()> {
-    (value.len() == 36
-        && [8, 13, 18, 23]
-            .iter()
-            .all(|index| value.as_bytes()[*index] == b'-')
-        && value
-            .bytes()
-            .enumerate()
-            .filter(|(index, _)| ![8, 13, 18, 23].contains(index))
-            .all(|(_, byte)| byte.is_ascii_hexdigit()))
-    .then_some(())
 }
 
 /// The role Pi's nested child writes into its own session info. Binding its

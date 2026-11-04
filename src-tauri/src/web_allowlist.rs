@@ -32,7 +32,7 @@ pub fn is_permitted_command(command: &str) -> bool {
         "get_hook_breakdown" => true,
         // `Storage::get_host_breakdown` — aggregates `token_usage` by hostname.
         "get_host_breakdown" => true,
-        // `Storage::get_llm_runtime_stats` — reads `session_events`/`runtime_hourly`.
+        // `Storage::get_llm_runtime_stats` — reads `session_events`/`runtime_turns`.
         "get_llm_runtime_stats" => true,
         // `Storage::get_model_usage_overview` — reads model observations and rollups.
         "get_model_usage_overview" => true,

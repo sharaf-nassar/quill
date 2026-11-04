@@ -805,7 +805,7 @@ fn classify_transcript_source_identity_inner(
                         None => crate::pi_session::read_stable_pi_session(&path)?.0.header,
                     };
                     Ok((
-                        resolve_pi_native_identity(&header)?,
+                        resolve_pi_native_identity(&header, &path)?,
                         TranscriptRecordDiagnostics::default(),
                     ))
                 } else {
@@ -2761,7 +2761,8 @@ fn parse_transcript_analytics_source_bytes_inner(
     let (native_identity, diagnostics, extracted, setting_events, session_name, pi_evidence) =
         if let Some(session) = pi_session {
             drop(bytes);
-            let native_identity = resolve_pi_native_identity(&session.header)?;
+            let native_identity =
+                resolve_pi_native_identity(&session.header, &source.canonical_path)?;
             let mut diagnostics = TranscriptRecordDiagnostics::default();
             let spans = pi_span_durations(&session, &mut diagnostics);
             let pi_evidence = build_pi_persisted_evidence(
@@ -5458,7 +5459,7 @@ mod tests {
                     "tool_actions",
                     "skill_usages",
                     "hook_invocations",
-                    "runtime_hourly",
+                    "runtime_turns",
                     "runtime_turn_state",
                     "model_usage_observations",
                     "model_usage_hourly",

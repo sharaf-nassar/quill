@@ -108,7 +108,7 @@ use crate::models::{
 /// a newer build would silently skip every unknown migration, start clean, and
 /// then fail every analytics insert on a column it cannot satisfy. `init`
 /// refuses to open anything above this instead.
-pub(crate) const MAX_SUPPORTED_SCHEMA_VERSION: i32 = 51;
+pub(crate) const MAX_SUPPORTED_SCHEMA_VERSION: i32 = 52;
 
 #[derive(Clone, Debug)]
 pub(crate) struct StartupMigrationPlan {
@@ -2073,7 +2073,9 @@ struct PreparedModelObservation<'a> {
 
 const MODEL_ROLLUP_HOUR_MS: i64 = 3_600_000;
 const RUNTIME_IDLE_THRESHOLD_MS: i64 = 5 * 60 * 1_000;
-const RUNTIME_TOOL_WAIT_MAX_MS: i64 = 6 * 60 * 60 * 1_000;
+/// Longest tool wait credited as active time. Observed machine tool waits stay
+/// under about 2.5 hours; longer gaps are waits on people or abandoned calls.
+pub(crate) const RUNTIME_TOOL_WAIT_MAX_MS: i64 = 3 * 60 * 60 * 1_000;
 
 #[derive(Clone, Debug)]
 struct PersistedRuntimeEvent {
@@ -2083,18 +2085,17 @@ struct PersistedRuntimeEvent {
     retention_eligible: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PreparedRuntimeHourlyRollup {
-    hour_utc: i64,
-    turn_count: i64,
-    runtime_millis: i64,
-    first_turn_start_ms: i64,
-    last_turn_end_ms: i64,
+/// One closed logical turn, stored as its own `runtime_turns` row so window
+/// reads can clip it exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreparedRuntimeTurn {
+    start_ms: i64,
+    end_ms: i64,
 }
 
 #[derive(Clone, Debug)]
 struct PreparedRuntimeFold {
-    rollups: Vec<PreparedRuntimeHourlyRollup>,
+    turns: Vec<PreparedRuntimeTurn>,
     finalized_through_rowid: i64,
     open_turn_started_ms: Option<i64>,
     open_turn_last_ms: Option<i64>,
@@ -2102,11 +2103,109 @@ struct PreparedRuntimeFold {
     open_turn_all_conforming: Option<bool>,
 }
 
-fn fold_persisted_runtime_events(
-    events: &[PersistedRuntimeEvent],
-    context: &str,
-) -> Result<PreparedRuntimeFold, String> {
-    let mut rollups = BTreeMap::<i64, PreparedRuntimeHourlyRollup>::new();
+/// End of the current turn when the gap from the `previous` event to the
+/// `next` closes it, or `None` when `next` continues the turn.
+///
+/// A sub-agent wait always closes the turn because the child's own chain
+/// counts that time. A tool wait continues up to the cap, and a longer one is
+/// credited only the cap. Every other gap, including a wait for a person's
+/// answer, continues within the idle threshold and otherwise ends at
+/// `previous`.
+fn runtime_turn_end_between(
+    previous_kind: &str,
+    previous_ms: i64,
+    next_kind: &str,
+    next_ms: i64,
+) -> Option<i64> {
+    let gap_ms = next_ms.saturating_sub(previous_ms);
+    if previous_kind == "asst_agent_wait" {
+        Some(previous_ms)
+    } else if previous_kind == "asst_tool_use" && next_kind == "user_tool_result" {
+        (gap_ms > RUNTIME_TOOL_WAIT_MAX_MS)
+            .then(|| previous_ms.saturating_add(RUNTIME_TOOL_WAIT_MAX_MS))
+    } else {
+        (gap_ms > RUNTIME_IDLE_THRESHOLD_MS).then_some(previous_ms)
+    }
+}
+
+/// Last instant an open turn ending in a `last_kind` event at `last_ms`
+/// claims at `now_ms`. Only a pending tool call may still be running. Once the
+/// cap passes without a result nothing shows the call ran at all, so the
+/// abandoned call is credited nothing.
+fn runtime_open_turn_end(last_kind: &str, last_ms: i64, now_ms: i64) -> i64 {
+    if last_kind == "asst_tool_use" && now_ms < last_ms.saturating_add(RUNTIME_TOOL_WAIT_MAX_MS) {
+        now_ms.max(last_ms)
+    } else {
+        last_ms
+    }
+}
+
+/// End credited when an open turn is sealed at `cutoff_ms`, or `None` while
+/// it can still change. A session close is evidence that a pending tool call
+/// stopped by then; without one, the call is final only once the cap passes
+/// and is then credited nothing, matching [`runtime_open_turn_end`].
+fn runtime_sealed_turn_end(
+    last_kind: &str,
+    last_ms: i64,
+    cutoff_ms: i64,
+    session_closed: bool,
+) -> Option<i64> {
+    if last_ms > cutoff_ms {
+        return None;
+    }
+    if last_kind != "asst_tool_use" {
+        return Some(last_ms);
+    }
+    let cap_end_ms = last_ms.saturating_add(RUNTIME_TOOL_WAIT_MAX_MS);
+    if session_closed {
+        Some(cutoff_ms.min(cap_end_ms))
+    } else {
+        (cap_end_ms <= cutoff_ms).then_some(last_ms)
+    }
+}
+
+/// Runtime credited inside `[from_ms, to_ms)` by a stored row spanning
+/// `[start_ms, end_ms]`. Per-turn rows hold exactly that span, so this clips
+/// them exactly; a legacy pruned hour row spreads its total evenly over its
+/// recorded turn bounds.
+fn runtime_overlap_secs(
+    runtime_secs: f64,
+    start_ms: i64,
+    end_ms: i64,
+    from_ms: i64,
+    to_ms: i64,
+) -> f64 {
+    let overlap_ms = end_ms.min(to_ms).saturating_sub(start_ms.max(from_ms));
+    if overlap_ms <= 0 || end_ms <= start_ms {
+        return 0.0;
+    }
+    runtime_secs * overlap_ms as f64 / end_ms.saturating_sub(start_ms) as f64
+}
+
+/// Add a row's runtime to the seven equal sparkline buckets over
+/// `[from_ms, now_ms)`, prorated by overlap so the buckets sum to the total.
+fn add_runtime_to_sparkline(
+    buckets: &mut [f64; 7],
+    runtime_secs: f64,
+    start_ms: i64,
+    end_ms: i64,
+    from_ms: i64,
+    now_ms: i64,
+) {
+    let width_ms = (now_ms - from_ms) as f64 / 7.0;
+    for (index, bucket) in buckets.iter_mut().enumerate() {
+        let bucket_start = from_ms + (width_ms * index as f64) as i64;
+        let bucket_end = if index == 6 {
+            now_ms
+        } else {
+            from_ms + (width_ms * (index + 1) as f64) as i64
+        };
+        *bucket += runtime_overlap_secs(runtime_secs, start_ms, end_ms, bucket_start, bucket_end);
+    }
+}
+
+fn fold_persisted_runtime_events(events: &[PersistedRuntimeEvent]) -> PreparedRuntimeFold {
+    let mut turns = Vec::new();
     let mut finalized_through_rowid = 0_i64;
     let mut open_turn_started_ms = None;
     let mut open_turn_last_ms = None;
@@ -2119,55 +2218,24 @@ fn fold_persisted_runtime_events(
         let mut previous = first;
 
         for event in events.iter().skip(1) {
-            let gap_ms = event.timestamp_ms.saturating_sub(previous.timestamp_ms);
-            let is_tool_wait = previous.kind == "asst_tool_use" && event.kind == "user_tool_result";
-            let continues_turn = if is_tool_wait {
-                gap_ms <= RUNTIME_TOOL_WAIT_MAX_MS
-            } else {
-                gap_ms <= RUNTIME_IDLE_THRESHOLD_MS
-            };
-
-            if continues_turn {
-                open_turn_min_rowid = open_turn_min_rowid.min(event.rowid);
-                turn_all_conforming &= event.retention_eligible;
-            } else {
-                let turn_end_ms = if is_tool_wait {
-                    previous
-                        .timestamp_ms
-                        .saturating_add(gap_ms.min(RUNTIME_TOOL_WAIT_MAX_MS))
-                } else {
-                    previous.timestamp_ms
-                };
+            if let Some(turn_end_ms) = runtime_turn_end_between(
+                &previous.kind,
+                previous.timestamp_ms,
+                &event.kind,
+                event.timestamp_ms,
+            ) {
                 if turn_end_ms > turn_start_ms {
-                    let hour_utc =
-                        turn_start_ms.div_euclid(MODEL_ROLLUP_HOUR_MS) * MODEL_ROLLUP_HOUR_MS;
-                    let rollup =
-                        rollups
-                            .entry(hour_utc)
-                            .or_insert_with(|| PreparedRuntimeHourlyRollup {
-                                hour_utc,
-                                turn_count: 0,
-                                runtime_millis: 0,
-                                first_turn_start_ms: turn_start_ms,
-                                last_turn_end_ms: turn_end_ms,
-                            });
-                    rollup.turn_count = rollup.turn_count.checked_add(1).ok_or_else(|| {
-                        format!("{context} runtime hourly turn count exceeds SQLite INTEGER range")
-                    })?;
-                    rollup.runtime_millis = rollup
-                        .runtime_millis
-                        .checked_add(turn_end_ms - turn_start_ms)
-                        .ok_or_else(|| {
-                            format!(
-                                "{context} runtime hourly duration exceeds SQLite INTEGER range"
-                            )
-                        })?;
-                    rollup.first_turn_start_ms = rollup.first_turn_start_ms.min(turn_start_ms);
-                    rollup.last_turn_end_ms = rollup.last_turn_end_ms.max(turn_end_ms);
+                    turns.push(PreparedRuntimeTurn {
+                        start_ms: turn_start_ms,
+                        end_ms: turn_end_ms,
+                    });
                 }
                 turn_start_ms = event.timestamp_ms;
                 open_turn_min_rowid = event.rowid;
                 turn_all_conforming = event.retention_eligible;
+            } else {
+                open_turn_min_rowid = open_turn_min_rowid.min(event.rowid);
+                turn_all_conforming &= event.retention_eligible;
             }
             previous = event;
         }
@@ -2178,16 +2246,18 @@ fn fold_persisted_runtime_events(
         open_turn_all_conforming = Some(turn_all_conforming);
     }
 
-    Ok(PreparedRuntimeFold {
-        rollups: rollups.into_values().collect(),
+    PreparedRuntimeFold {
+        turns,
         finalized_through_rowid,
         open_turn_started_ms,
         open_turn_last_ms,
         open_turn_last_kind,
         open_turn_all_conforming,
-    })
+    }
 }
 
+/// Seal a fold's open turn at a session close, mirroring
+/// [`seal_runtime_open_turn`] for retention coverage checks.
 fn close_persisted_runtime_fold(
     mut fold: PreparedRuntimeFold,
     events: &[PersistedRuntimeEvent],
@@ -2199,35 +2269,16 @@ fn close_persisted_runtime_fold(
     let Some(last) = events.last() else {
         return fold;
     };
-    let turn_end_ms = if last.kind == "asst_tool_use" {
-        last.timestamp_ms.saturating_add(RUNTIME_TOOL_WAIT_MAX_MS)
-    } else {
-        last.timestamp_ms
-    };
-    if turn_end_ms > closed_at_ms {
+    let Some(turn_end_ms) =
+        runtime_sealed_turn_end(&last.kind, last.timestamp_ms, closed_at_ms, true)
+    else {
         return fold;
-    }
+    };
     if turn_end_ms > turn_start_ms {
-        let hour_utc = turn_start_ms.div_euclid(MODEL_ROLLUP_HOUR_MS) * MODEL_ROLLUP_HOUR_MS;
-        if let Some(rollup) = fold
-            .rollups
-            .iter_mut()
-            .find(|rollup| rollup.hour_utc == hour_utc)
-        {
-            rollup.turn_count += 1;
-            rollup.runtime_millis += turn_end_ms - turn_start_ms;
-            rollup.first_turn_start_ms = rollup.first_turn_start_ms.min(turn_start_ms);
-            rollup.last_turn_end_ms = rollup.last_turn_end_ms.max(turn_end_ms);
-        } else {
-            fold.rollups.push(PreparedRuntimeHourlyRollup {
-                hour_utc,
-                turn_count: 1,
-                runtime_millis: turn_end_ms - turn_start_ms,
-                first_turn_start_ms: turn_start_ms,
-                last_turn_end_ms: turn_end_ms,
-            });
-            fold.rollups.sort_unstable_by_key(|rollup| rollup.hour_utc);
-        }
+        fold.turns.push(PreparedRuntimeTurn {
+            start_ms: turn_start_ms,
+            end_ms: turn_end_ms,
+        });
     }
     fold.finalized_through_rowid = events
         .iter()
@@ -2241,6 +2292,43 @@ fn close_persisted_runtime_fold(
     fold
 }
 
+/// Write closed turns for one source. A conflict can only be a replay of the
+/// same turn, so it is overwritten, while a pruned legacy row stays
+/// authoritative.
+fn insert_runtime_turns(
+    tx: &rusqlite::Transaction<'_>,
+    provider: &str,
+    source_key: &str,
+    session_id: &str,
+    turns: &[PreparedRuntimeTurn],
+) -> rusqlite::Result<usize> {
+    let mut statement = tx.prepare_cached(
+        "INSERT INTO runtime_turns (
+             turn_start_ms, provider, source_key, session_id, turn_count,
+             runtime_secs, first_turn_start_ms, last_turn_end_ms, raw_pruned
+         ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?1, ?6, 0)
+         ON CONFLICT(turn_start_ms, provider, source_key) DO UPDATE SET
+             session_id = excluded.session_id,
+             turn_count = 1,
+             runtime_secs = excluded.runtime_secs,
+             first_turn_start_ms = excluded.first_turn_start_ms,
+             last_turn_end_ms = excluded.last_turn_end_ms
+         WHERE runtime_turns.raw_pruned = 0",
+    )?;
+    let mut written = 0_usize;
+    for turn in turns {
+        written += statement.execute(params![
+            turn.start_ms,
+            provider,
+            source_key,
+            session_id,
+            (turn.end_ms - turn.start_ms) as f64 / 1_000.0,
+            turn.end_ms,
+        ])?;
+    }
+    Ok(written)
+}
+
 #[derive(Clone, Debug)]
 struct PreparedRuntimeBackfillSource {
     provider: String,
@@ -2252,9 +2340,11 @@ struct PreparedRuntimeBackfillSource {
     row_count: u64,
     content_sha256: Option<String>,
     seen_generation: i64,
-    rollups: Vec<PreparedRuntimeHourlyRollup>,
+    turns: Vec<PreparedRuntimeTurn>,
     finalized_through_rowid: i64,
     open_turn_started_ms: Option<i64>,
+    open_turn_last_ms: Option<i64>,
+    open_turn_last_kind: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2753,7 +2843,7 @@ pub(crate) fn refold_runtime_source_identity(
 
     let deleted_rollup_rows = tx
         .execute(
-            "DELETE FROM runtime_hourly
+            "DELETE FROM runtime_turns
              WHERE provider = ?1 AND source_key = ?2 AND raw_pruned = 0",
             params![provider, source_key],
         )
@@ -2766,41 +2856,11 @@ pub(crate) fn refold_runtime_source_identity(
         )
         .map_err(|error| format!("Delete replaced runtime turn state: {error}"))?;
 
-    let fold = fold_persisted_runtime_events(&events, "Runtime source refold")?;
+    let fold = fold_persisted_runtime_events(&events);
 
-    let mut folded_rollup_rows = 0_usize;
-    if !fold.rollups.is_empty() {
-        let mut statement = tx
-            .prepare_cached(
-                "INSERT INTO runtime_hourly (
-                     hour_utc, provider, source_key, session_id, turn_count,
-                     runtime_secs, first_turn_start_ms, last_turn_end_ms,
-                     raw_pruned
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
-                 ON CONFLICT(hour_utc, provider, source_key) DO UPDATE SET
-                     session_id = excluded.session_id,
-                     turn_count = excluded.turn_count,
-                     runtime_secs = excluded.runtime_secs,
-                     first_turn_start_ms = excluded.first_turn_start_ms,
-                     last_turn_end_ms = excluded.last_turn_end_ms
-                 WHERE runtime_hourly.raw_pruned = 0",
-            )
-            .map_err(|error| format!("Prepare runtime hourly refold: {error}"))?;
-        for rollup in &fold.rollups {
-            folded_rollup_rows += statement
-                .execute(params![
-                    rollup.hour_utc,
-                    provider,
-                    source_key,
-                    session_id,
-                    rollup.turn_count,
-                    rollup.runtime_millis as f64 / 1_000.0,
-                    rollup.first_turn_start_ms,
-                    rollup.last_turn_end_ms,
-                ])
-                .map_err(|error| format!("UPSERT runtime hourly refold: {error}"))?;
-        }
-    }
+    let folded_rollup_rows =
+        insert_runtime_turns(tx, provider, source_key, session_id, &fold.turns)
+            .map_err(|error| format!("Write refolded runtime turns: {error}"))?;
 
     let compact_live_tail = tx
         .query_row(
@@ -2834,12 +2894,11 @@ pub(crate) fn refold_runtime_source_identity(
                 source_key,
                 finalized_through_rowid,
                 open_turn_started_ms,
-                compact_live_tail
-                    .then_some(fold.open_turn_last_ms)
-                    .flatten(),
-                compact_live_tail
-                    .then_some(fold.open_turn_last_kind.as_deref())
-                    .flatten(),
+                // Every source records its open turn's last event so window
+                // reads can skip tails that end before the window; only live
+                // sources add conformance, which selects the compact seal.
+                fold.open_turn_last_ms,
+                fold.open_turn_last_kind.as_deref(),
                 compact_live_tail
                     .then_some(fold.open_turn_all_conforming)
                     .flatten(),
@@ -2868,51 +2927,6 @@ pub(crate) fn refold_runtime_source_identity(
         }
     }
 
-    Ok(())
-}
-
-fn add_runtime_rollup_deltas(
-    tx: &rusqlite::Transaction<'_>,
-    provider: &str,
-    source_key: &str,
-    session_id: &str,
-    rollups: &[PreparedRuntimeHourlyRollup],
-) -> Result<(), String> {
-    let mut statement = tx
-        .prepare_cached(
-            "INSERT INTO runtime_hourly (
-                 hour_utc, provider, source_key, session_id, turn_count,
-                 runtime_secs, first_turn_start_ms, last_turn_end_ms,
-                 raw_pruned
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
-             ON CONFLICT(hour_utc, provider, source_key) DO UPDATE SET
-                 session_id = excluded.session_id,
-                 turn_count = runtime_hourly.turn_count + excluded.turn_count,
-                 runtime_secs = runtime_hourly.runtime_secs + excluded.runtime_secs,
-                 first_turn_start_ms = MIN(
-                     runtime_hourly.first_turn_start_ms,
-                     excluded.first_turn_start_ms
-                 ),
-                 last_turn_end_ms = MAX(
-                     runtime_hourly.last_turn_end_ms,
-                     excluded.last_turn_end_ms
-                 )",
-        )
-        .map_err(|error| format!("Prepare incremental runtime rollup: {error}"))?;
-    for rollup in rollups {
-        statement
-            .execute(params![
-                rollup.hour_utc,
-                provider,
-                source_key,
-                session_id,
-                rollup.turn_count,
-                rollup.runtime_millis as f64 / 1_000.0,
-                rollup.first_turn_start_ms,
-                rollup.last_turn_end_ms,
-            ])
-            .map_err(|error| format!("Add incremental runtime rollup: {error}"))?;
-    }
     Ok(())
 }
 
@@ -2989,48 +3003,20 @@ fn advance_live_runtime_source_identity(
             ));
         }
     };
-    let mut rollups = BTreeMap::<i64, PreparedRuntimeHourlyRollup>::new();
+    let mut turns = Vec::new();
     for event in &events {
         if let Some(prior) = previous.as_ref() {
-            let gap_ms = event.timestamp_ms.saturating_sub(prior.timestamp_ms);
-            let is_tool_wait = prior.kind == "asst_tool_use" && event.kind == "user_tool_result";
-            let continues_turn = if is_tool_wait {
-                gap_ms <= RUNTIME_TOOL_WAIT_MAX_MS
-            } else {
-                gap_ms <= RUNTIME_IDLE_THRESHOLD_MS
-            };
-            if !continues_turn {
-                let turn_end_ms = if is_tool_wait {
-                    prior
-                        .timestamp_ms
-                        .saturating_add(gap_ms.min(RUNTIME_TOOL_WAIT_MAX_MS))
-                } else {
-                    prior.timestamp_ms
-                };
+            if let Some(turn_end_ms) = runtime_turn_end_between(
+                &prior.kind,
+                prior.timestamp_ms,
+                &event.kind,
+                event.timestamp_ms,
+            ) {
                 if turn_end_ms > turn_start_ms {
-                    let hour_utc =
-                        turn_start_ms.div_euclid(MODEL_ROLLUP_HOUR_MS) * MODEL_ROLLUP_HOUR_MS;
-                    let rollup =
-                        rollups
-                            .entry(hour_utc)
-                            .or_insert_with(|| PreparedRuntimeHourlyRollup {
-                                hour_utc,
-                                turn_count: 0,
-                                runtime_millis: 0,
-                                first_turn_start_ms: turn_start_ms,
-                                last_turn_end_ms: turn_end_ms,
-                            });
-                    rollup.turn_count = rollup.turn_count.checked_add(1).ok_or_else(|| {
-                        "Incremental runtime turn count exceeds SQLite INTEGER range".to_string()
-                    })?;
-                    rollup.runtime_millis = rollup
-                        .runtime_millis
-                        .checked_add(turn_end_ms - turn_start_ms)
-                        .ok_or_else(|| {
-                            "Incremental runtime duration exceeds SQLite INTEGER range".to_string()
-                        })?;
-                    rollup.first_turn_start_ms = rollup.first_turn_start_ms.min(turn_start_ms);
-                    rollup.last_turn_end_ms = rollup.last_turn_end_ms.max(turn_end_ms);
+                    turns.push(PreparedRuntimeTurn {
+                        start_ms: turn_start_ms,
+                        end_ms: turn_end_ms,
+                    });
                 }
                 turn_start_ms = event.timestamp_ms;
                 turn_all_conforming = event.retention_eligible;
@@ -3043,8 +3029,8 @@ fn advance_live_runtime_source_identity(
         previous = Some(event.clone());
     }
     let previous = previous.expect("non-empty incremental runtime input");
-    let rollups = rollups.into_values().collect::<Vec<_>>();
-    add_runtime_rollup_deltas(tx, provider, source_key, session_id, &rollups)?;
+    insert_runtime_turns(tx, provider, source_key, session_id, &turns)
+        .map_err(|error| format!("Add incremental runtime turns: {error}"))?;
     tx.execute(
         "INSERT INTO runtime_turn_state (
              provider, source_key, finalized_through_rowid,
@@ -3146,19 +3132,19 @@ pub(crate) fn verify_runtime_rollup_source_coverage(
         events
     };
     events.sort_unstable_by_key(|event| (event.timestamp_ms, event.rowid));
-    let mut fold = fold_persisted_runtime_events(&events, "Runtime retention coverage")?;
+    let mut fold = fold_persisted_runtime_events(&events);
     if let Some(closed_at_ms) = live_closed_at_ms {
         fold = close_persisted_runtime_fold(fold, &events, closed_at_ms.saturating_add(1));
     }
 
-    let mut authoritative_hours = HashSet::new();
+    let mut authoritative_starts = HashSet::new();
     let mut actual = BTreeMap::new();
     {
         let mut statement = tx
             .prepare(
-                "SELECT hour_utc, session_id, turn_count, runtime_secs,
+                "SELECT turn_start_ms, session_id, turn_count, runtime_secs,
                         first_turn_start_ms, last_turn_end_ms, raw_pruned
-                 FROM runtime_hourly
+                 FROM runtime_turns
                  WHERE provider = ?1 AND source_key = ?2",
             )
             .map_err(|error| format!("Prepare runtime retention rollup read: {error}"))?;
@@ -3176,36 +3162,31 @@ pub(crate) fn verify_runtime_rollup_source_coverage(
             })
             .map_err(|error| format!("Query runtime retention rollups: {error}"))?;
         for row in rows {
-            let (hour, row_session_id, turns, seconds, first, last, raw_pruned) =
+            let (start, row_session_id, turns, seconds, first, last, raw_pruned) =
                 row.map_err(|error| format!("Read runtime retention rollup: {error}"))?;
             if row_session_id != session_id {
                 return Err(format!(
-                    "Runtime retention rollup {provider}/{source_key}/{hour} has the wrong session identity"
+                    "Runtime retention rollup {provider}/{source_key}/{start} has the wrong session identity"
                 ));
             }
             if raw_pruned == 1 {
-                authoritative_hours.insert(hour);
+                authoritative_starts.insert(start);
             } else {
                 actual.insert(
-                    hour,
+                    start,
                     (turns, (seconds * 1_000.0).round() as i64, first, last),
                 );
             }
         }
     }
     let expected = fold
-        .rollups
+        .turns
         .iter()
-        .filter(|rollup| !authoritative_hours.contains(&rollup.hour_utc))
-        .map(|rollup| {
+        .filter(|turn| !authoritative_starts.contains(&turn.start_ms))
+        .map(|turn| {
             (
-                rollup.hour_utc,
-                (
-                    rollup.turn_count,
-                    rollup.runtime_millis,
-                    rollup.first_turn_start_ms,
-                    rollup.last_turn_end_ms,
-                ),
+                turn.start_ms,
+                (1, turn.end_ms - turn.start_ms, turn.start_ms, turn.end_ms),
             )
         })
         .collect::<BTreeMap<_, _>>();
@@ -3252,6 +3233,10 @@ pub(crate) fn seal_runtime_open_turn_for_retention(
     seal_runtime_open_turn(tx, provider, source_key, cutoff_ms, true)
 }
 
+/// Move a source's open turn into `runtime_turns` once it can no longer change
+/// at `cutoff_ms`. Retention seals with `require_conforming_timestamp`; every
+/// other caller seals at a session close, whose time bounds a pending tool
+/// call (see [`runtime_sealed_turn_end`]).
 fn seal_runtime_open_turn(
     tx: &rusqlite::Transaction<'_>,
     provider: &str,
@@ -3302,32 +3287,29 @@ fn seal_runtime_open_turn(
         if require_conforming_timestamp && !all_conforming {
             return Ok(0);
         }
-        let turn_end_ms = if last_kind == "asst_tool_use" {
-            last_event_ms.saturating_add(RUNTIME_TOOL_WAIT_MAX_MS)
-        } else {
-            last_event_ms
-        };
-        if turn_end_ms > cutoff_ms {
+        let Some(turn_end_ms) = runtime_sealed_turn_end(
+            last_kind,
+            last_event_ms,
+            cutoff_ms,
+            !require_conforming_timestamp,
+        ) else {
             return Ok(0);
-        }
+        };
         let mut changed = 0_usize;
         if turn_end_ms > open_turn_started_ms {
-            let hour_utc =
-                open_turn_started_ms.div_euclid(MODEL_ROLLUP_HOUR_MS) * MODEL_ROLLUP_HOUR_MS;
-            add_runtime_rollup_deltas(
-                tx,
-                provider,
-                source_key,
-                &session_id,
-                &[PreparedRuntimeHourlyRollup {
-                    hour_utc,
-                    turn_count: 1,
-                    runtime_millis: turn_end_ms - open_turn_started_ms,
-                    first_turn_start_ms: open_turn_started_ms,
-                    last_turn_end_ms: turn_end_ms,
-                }],
-            )?;
-            changed = changed.saturating_add(1);
+            changed = changed.saturating_add(
+                insert_runtime_turns(
+                    tx,
+                    provider,
+                    source_key,
+                    &session_id,
+                    &[PreparedRuntimeTurn {
+                        start_ms: open_turn_started_ms,
+                        end_ms: turn_end_ms,
+                    }],
+                )
+                .map_err(|error| format!("Seal compact runtime turn: {error}"))?,
+            );
         }
         changed = changed.saturating_add(
             tx.execute(
@@ -3389,45 +3371,26 @@ fn seal_runtime_open_turn(
     let (_, _, last_kind) = open_events
         .last()
         .expect("non-empty runtime retention open tail");
-    let turn_end_ms = if last_kind == "asst_tool_use" {
-        last_event_ms.saturating_add(RUNTIME_TOOL_WAIT_MAX_MS)
-    } else {
-        last_event_ms
-    };
-    if turn_end_ms > cutoff_ms {
+    let Some(turn_end_ms) = runtime_sealed_turn_end(
+        last_kind,
+        last_event_ms,
+        cutoff_ms,
+        !require_conforming_timestamp,
+    ) else {
         return Ok(0);
-    }
+    };
     let mut changed = 0_usize;
     if turn_end_ms > open_turn_started_ms {
-        let hour_utc = open_turn_started_ms.div_euclid(MODEL_ROLLUP_HOUR_MS) * MODEL_ROLLUP_HOUR_MS;
         changed = changed.saturating_add(
-            tx.execute(
-                "INSERT INTO runtime_hourly (
-                     hour_utc, provider, source_key, session_id, turn_count,
-                     runtime_secs, first_turn_start_ms, last_turn_end_ms,
-                     raw_pruned
-                 ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, 0)
-                 ON CONFLICT(hour_utc, provider, source_key) DO UPDATE SET
-                     session_id = excluded.session_id,
-                     turn_count = runtime_hourly.turn_count + 1,
-                     runtime_secs = runtime_hourly.runtime_secs + excluded.runtime_secs,
-                     first_turn_start_ms = MIN(
-                         runtime_hourly.first_turn_start_ms,
-                         excluded.first_turn_start_ms
-                     ),
-                     last_turn_end_ms = MAX(
-                         runtime_hourly.last_turn_end_ms,
-                         excluded.last_turn_end_ms
-                     )",
-                params![
-                    hour_utc,
-                    provider,
-                    source_key,
-                    session_id,
-                    (turn_end_ms - open_turn_started_ms) as f64 / 1_000.0,
-                    open_turn_started_ms,
-                    turn_end_ms,
-                ],
+            insert_runtime_turns(
+                tx,
+                provider,
+                source_key,
+                &session_id,
+                &[PreparedRuntimeTurn {
+                    start_ms: open_turn_started_ms,
+                    end_ms: turn_end_ms,
+                }],
             )
             .map_err(|error| format!("Seal runtime retention open turn: {error}"))?,
         );
@@ -3857,8 +3820,7 @@ impl RuntimeRollupBackfillTarget {
             });
         }
 
-        let fold = fold_persisted_runtime_events(&events, "Runtime backfill")
-            .map_err(runtime_backfill_sql_error)?;
+        let fold = fold_persisted_runtime_events(&events);
 
         Ok(Some(PreparedRuntimeBackfillSource {
             provider,
@@ -3870,9 +3832,11 @@ impl RuntimeRollupBackfillTarget {
             row_count,
             content_sha256,
             seen_generation,
-            rollups: fold.rollups,
+            turns: fold.turns,
             finalized_through_rowid: fold.finalized_through_rowid,
             open_turn_started_ms: fold.open_turn_started_ms,
+            open_turn_last_ms: fold.open_turn_last_ms,
+            open_turn_last_kind: fold.open_turn_last_kind,
         }))
     }
 }
@@ -3951,7 +3915,7 @@ impl RollupBackfillTarget for RuntimeRollupBackfillTarget {
     ) -> rusqlite::Result<RollupBackfillChunk> {
         let reset_changed = if state.done_through.is_none() {
             let deleted_rollups = tx.execute(
-                "DELETE FROM runtime_hourly AS rollup
+                "DELETE FROM runtime_turns AS rollup
                  WHERE raw_pruned = 0 AND EXISTS (
                      SELECT 1 FROM transcript_analytics_sources AS source
                      WHERE source.provider = rollup.provider
@@ -4032,7 +3996,7 @@ impl RollupBackfillTarget for RuntimeRollupBackfillTarget {
         }
 
         tx.execute(
-            "DELETE FROM runtime_hourly
+            "DELETE FROM runtime_turns
              WHERE provider = ?1 AND source_key = ?2 AND raw_pruned = 0",
             params![prepared.provider, prepared.source_key],
         )?;
@@ -4041,43 +4005,26 @@ impl RollupBackfillTarget for RuntimeRollupBackfillTarget {
              WHERE provider = ?1 AND source_key = ?2",
             params![prepared.provider, prepared.source_key],
         )?;
-        for rollup in &prepared.rollups {
-            tx.execute(
-                "INSERT INTO runtime_hourly (
-                     hour_utc, provider, source_key, session_id, turn_count,
-                     runtime_secs, first_turn_start_ms, last_turn_end_ms,
-                     raw_pruned
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
-                 ON CONFLICT(hour_utc, provider, source_key) DO UPDATE SET
-                     session_id = excluded.session_id,
-                     turn_count = excluded.turn_count,
-                     runtime_secs = excluded.runtime_secs,
-                     first_turn_start_ms = excluded.first_turn_start_ms,
-                     last_turn_end_ms = excluded.last_turn_end_ms
-                 WHERE runtime_hourly.raw_pruned = 0",
-                params![
-                    rollup.hour_utc,
-                    prepared.provider,
-                    prepared.source_key,
-                    prepared.session_id,
-                    rollup.turn_count,
-                    rollup.runtime_millis as f64 / 1_000.0,
-                    rollup.first_turn_start_ms,
-                    rollup.last_turn_end_ms,
-                ],
-            )?;
-        }
+        insert_runtime_turns(
+            tx,
+            &prepared.provider,
+            &prepared.source_key,
+            &prepared.session_id,
+            &prepared.turns,
+        )?;
         if let Some(open_turn_started_ms) = prepared.open_turn_started_ms {
             tx.execute(
                 "INSERT INTO runtime_turn_state (
                      provider, source_key, finalized_through_rowid,
-                     open_turn_started_ms
-                 ) VALUES (?1, ?2, ?3, ?4)",
+                     open_turn_started_ms, open_turn_last_ms, open_turn_last_kind
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     prepared.provider,
                     prepared.source_key,
                     prepared.finalized_through_rowid,
                     open_turn_started_ms,
+                    prepared.open_turn_last_ms,
+                    prepared.open_turn_last_kind,
                 ],
             )?;
         }
@@ -4141,11 +4088,12 @@ impl RollupBackfillTarget for RuntimeRollupBackfillTarget {
 }
 
 struct RuntimeRollupStatsRow {
-    hour_utc: i64,
     provider: String,
     session_id: String,
     turn_count: i64,
     runtime_secs: f64,
+    start_ms: i64,
+    end_ms: i64,
 }
 
 struct RuntimeOpenTailStatsRow {
@@ -4162,9 +4110,12 @@ struct CompletedRuntimeRollupRows {
     open_tails: Vec<RuntimeOpenTailStatsRow>,
 }
 
+/// Read every stored turn, open tail, and source-less live turn that can
+/// overlap `[from_ms, now_ms)`, or `None` before runtime backfill completes.
 fn read_completed_runtime_rollup_rows(
     conn: &Connection,
-    window_start_ms: i64,
+    from_ms: i64,
+    now_ms: i64,
     parent_only: bool,
 ) -> Result<Option<CompletedRuntimeRollupRows>, String> {
     let complete = conn
@@ -4180,13 +4131,15 @@ fn read_completed_runtime_rollup_rows(
     }
 
     let rollup_sql = format!(
-        "SELECT rollup.hour_utc, rollup.provider, rollup.session_id,
-                rollup.turn_count, rollup.runtime_secs
-         FROM runtime_hourly AS rollup
+        "SELECT rollup.provider, rollup.session_id, rollup.turn_count,
+                rollup.runtime_secs, rollup.first_turn_start_ms,
+                rollup.last_turn_end_ms
+         FROM runtime_turns AS rollup INDEXED BY idx_runtime_turns_end
          JOIN transcript_analytics_sources AS source
            ON source.provider = rollup.provider
           AND source.source_key = rollup.source_key
-         WHERE rollup.hour_utc >= ?1
+         WHERE rollup.last_turn_end_ms > ?1
+           AND rollup.first_turn_start_ms < ?2
            AND {ACTIVE_RUNTIME_SOURCE_PREDICATE}{}",
         if parent_only {
             " AND source.is_sidechain = 0"
@@ -4199,13 +4152,14 @@ fn read_completed_runtime_rollup_rows(
             .prepare(&rollup_sql)
             .map_err(|error| format!("Prepare runtime rollup query: {error}"))?;
         let rows = statement
-            .query_map(params![window_start_ms], |row| {
+            .query_map(params![from_ms, now_ms], |row| {
                 Ok(RuntimeRollupStatsRow {
-                    hour_utc: row.get(0)?,
-                    provider: row.get(1)?,
-                    session_id: row.get(2)?,
-                    turn_count: row.get(3)?,
-                    runtime_secs: row.get(4)?,
+                    provider: row.get(0)?,
+                    session_id: row.get(1)?,
+                    turn_count: row.get(2)?,
+                    runtime_secs: row.get(3)?,
+                    start_ms: row.get(4)?,
+                    end_ms: row.get(5)?,
                 })
             })
             .map_err(|error| format!("Query runtime rollups: {error}"))?;
@@ -4213,6 +4167,10 @@ fn read_completed_runtime_rollup_rows(
             .map_err(|error| format!("Read runtime rollup: {error}"))?
     };
 
+    // An open turn ends at most one tool-wait cap after its last event, so
+    // tails whose recorded last event precedes that horizon are skipped
+    // before their correlated last-event seek.
+    let horizon_ms = from_ms.saturating_sub(RUNTIME_TOOL_WAIT_MAX_MS);
     let tail_sql = format!(
         "SELECT state.open_turn_started_ms, source.provider,
                 source.analytics_session_id, state.open_turn_last_ms,
@@ -4232,10 +4190,8 @@ fn read_completed_runtime_rollup_rows(
          JOIN transcript_analytics_sources AS source
            ON source.provider = state.provider
           AND source.source_key = state.source_key
-         LEFT JOIN live_analytics_sessions AS live
-           ON live.provider = source.provider
-          AND live.session_id = source.analytics_session_id
-         WHERE state.open_turn_started_ms >= ?1
+         WHERE state.open_turn_started_ms < ?1
+           AND (state.open_turn_last_ms IS NULL OR state.open_turn_last_ms >= ?2)
            AND {ACTIVE_RUNTIME_SOURCE_PREDICATE}{}",
         if parent_only {
             " AND source.is_sidechain = 0"
@@ -4248,7 +4204,7 @@ fn read_completed_runtime_rollup_rows(
             .prepare(&tail_sql)
             .map_err(|error| format!("Prepare runtime open-tail query: {error}"))?;
         let rows = statement
-            .query_map(params![window_start_ms], |row| {
+            .query_map(params![now_ms, horizon_ms], |row| {
                 Ok(RuntimeOpenTailStatsRow {
                     turn_start_ms: row.get(0)?,
                     provider: row.get(1)?,
@@ -4263,7 +4219,7 @@ fn read_completed_runtime_rollup_rows(
             .map_err(|error| format!("Read runtime open-tail row: {error}"))?
     };
 
-    let window_start = DateTime::<Utc>::from_timestamp_millis(window_start_ms)
+    let horizon = DateTime::<Utc>::from_timestamp_millis(horizon_ms)
         .ok_or_else(|| "Runtime window start is outside the supported range".to_string())?
         .to_rfc3339();
     let live_sql = if parent_only {
@@ -4287,7 +4243,7 @@ fn read_completed_runtime_rollup_rows(
             .prepare(live_sql)
             .map_err(|error| format!("Prepare live runtime query: {error}"))?;
         let rows = statement
-            .query_map(params![window_start], |row| {
+            .query_map(params![horizon], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -4315,32 +4271,27 @@ fn read_completed_runtime_rollup_rows(
         }
     }
     for ((provider, session_id, _), events) in live_by_chain {
-        let Some(last) = events.last() else {
-            continue;
-        };
-        let packed_last_event = format!(
-            "{}\u{1f}{}",
-            DateTime::<Utc>::from_timestamp_millis(last.timestamp_ms)
-                .expect("parsed live runtime timestamp remains representable")
-                .to_rfc3339(),
-            last.kind
-        );
-        let fold = fold_persisted_runtime_events(&events, "Live runtime read")?;
-        rollups.extend(fold.rollups.into_iter().map(|row| RuntimeRollupStatsRow {
-            hour_utc: row.hour_utc,
+        let fold = fold_persisted_runtime_events(&events);
+        rollups.extend(fold.turns.into_iter().map(|turn| RuntimeRollupStatsRow {
             provider: provider.clone(),
             session_id: session_id.clone(),
-            turn_count: row.turn_count,
-            runtime_secs: row.runtime_millis as f64 / 1_000.0,
+            turn_count: 1,
+            runtime_secs: (turn.end_ms - turn.start_ms) as f64 / 1_000.0,
+            start_ms: turn.start_ms,
+            end_ms: turn.end_ms,
         }));
-        if let Some(turn_start_ms) = fold.open_turn_started_ms {
+        if let (Some(turn_start_ms), Some(last_event_ms), Some(last_event_kind)) = (
+            fold.open_turn_started_ms,
+            fold.open_turn_last_ms,
+            fold.open_turn_last_kind,
+        ) {
             open_tails.push(RuntimeOpenTailStatsRow {
                 turn_start_ms,
                 provider,
                 session_id,
-                last_event_ms: None,
-                last_event_kind: None,
-                packed_last_event: Some(packed_last_event),
+                last_event_ms: Some(last_event_ms),
+                last_event_kind: Some(last_event_kind),
+                packed_last_event: None,
             });
         }
     }
@@ -4351,28 +4302,60 @@ fn read_completed_runtime_rollup_rows(
     }))
 }
 
+/// Clip stored and open turns to `[from, now)`. Each turn counts once when it
+/// overlaps the window, and the sparkline prorates runtime by overlap.
 fn shape_completed_runtime_rollup_stats(
     rows: CompletedRuntimeRollupRows,
     from: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<LlmRuntimeStats, String> {
-    let range_secs = (now - from).num_seconds() as f64;
-    let bucket_secs = range_secs / 7.0;
-    let from_epoch_ms = from.timestamp_millis() as f64;
+    let from_ms = from.timestamp_millis();
+    let now_ms = now.timestamp_millis();
     let mut total_runtime_secs = 0.0_f64;
     let mut turn_count = 0_i64;
     let mut sessions = HashSet::<(String, String)>::new();
     let mut bucket_sums = [0.0_f64; 7];
 
-    for row in rows.rollups {
-        total_runtime_secs += row.runtime_secs;
+    let mut add_span = |provider: String,
+                        session_id: String,
+                        turns: i64,
+                        runtime_secs: f64,
+                        start_ms: i64,
+                        end_ms: i64|
+     -> Result<(), String> {
+        // A session active in the window counts even when its only turn has
+        // no measurable length yet.
+        if start_ms < now_ms && end_ms >= from_ms {
+            sessions.insert((provider, session_id));
+        }
+        let seconds = runtime_overlap_secs(runtime_secs, start_ms, end_ms, from_ms, now_ms);
+        if seconds <= 0.0 {
+            return Ok(());
+        }
+        total_runtime_secs += seconds;
         turn_count = turn_count
-            .checked_add(row.turn_count)
+            .checked_add(turns)
             .ok_or_else(|| "Runtime rollup turn count overflowed".to_string())?;
-        sessions.insert((row.provider, row.session_id));
-        let bucket =
-            ((((row.hour_utc as f64 - from_epoch_ms) / 1_000.0) / bucket_secs).max(0.0)) as usize;
-        bucket_sums[bucket.min(6)] += row.runtime_secs;
+        add_runtime_to_sparkline(
+            &mut bucket_sums,
+            runtime_secs,
+            start_ms,
+            end_ms,
+            from_ms,
+            now_ms,
+        );
+        Ok(())
+    };
+
+    for row in rows.rollups {
+        add_span(
+            row.provider,
+            row.session_id,
+            row.turn_count,
+            row.runtime_secs,
+            row.start_ms,
+            row.end_ms,
+        )?;
     }
 
     for row in rows.open_tails {
@@ -4390,21 +4373,15 @@ fn shape_completed_runtime_rollup_stats(
                 (timestamp.timestamp_millis(), kind.to_string())
             }
         };
-        let end_ms = if kind == "asst_tool_use" {
-            now.timestamp_millis()
-                .min(last_event_ms.saturating_add(RUNTIME_TOOL_WAIT_MAX_MS))
-        } else {
-            last_event_ms
-        };
-        let duration = end_ms.saturating_sub(row.turn_start_ms) as f64 / 1_000.0;
-        sessions.insert((row.provider, row.session_id));
-        if duration > 0.0 {
-            total_runtime_secs += duration;
-            turn_count += 1;
-            let bucket = ((((row.turn_start_ms as f64 - from_epoch_ms) / 1_000.0) / bucket_secs)
-                .max(0.0)) as usize;
-            bucket_sums[bucket.min(6)] += duration;
-        }
+        let end_ms = runtime_open_turn_end(&kind, last_event_ms, now_ms);
+        add_span(
+            row.provider,
+            row.session_id,
+            1,
+            end_ms.saturating_sub(row.turn_start_ms) as f64 / 1_000.0,
+            row.turn_start_ms,
+            end_ms,
+        )?;
     }
     let avg_per_turn_secs = if turn_count > 0 {
         total_runtime_secs / turn_count as f64
@@ -4600,7 +4577,7 @@ fn delete_runtime_rollups_for_sources_in_transaction(
     sources: &[(String, String)],
 ) -> Result<usize, String> {
     let mut deleted = 0_usize;
-    for table in ["runtime_hourly", "runtime_turn_state"] {
+    for table in ["runtime_turns", "runtime_turn_state"] {
         let mut statement = tx
             .prepare_cached(&format!(
                 "DELETE FROM {table} WHERE provider = ?1 AND source_key = ?2"
@@ -9775,6 +9752,50 @@ impl Storage {
                 .map_err(|e| format!("Migration 37 commit: {e}"))?;
         }
 
+        // Migration 52 stores one row per closed turn instead of per hour. The
+        // rename runs here, before migrations 44 and 45 call the shared runtime
+        // fold that writes the new table; its rows are rebuilt by migration 52.
+        if current_version < 52 && table_has_column(&conn, "runtime_hourly", "hour_utc") {
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("Migration 52 (rename runtime rollup begin): {e}"))?;
+            if table_has_column(&tx, "runtime_turns", "turn_start_ms") {
+                // A replayed migration 37 recreated an empty legacy table
+                // beside the renamed one; rows there would be data to keep.
+                let legacy_rows = tx
+                    .query_row("SELECT COUNT(*) FROM runtime_hourly", [], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .map_err(|e| format!("Migration 52 (count legacy runtime rows): {e}"))?;
+                if legacy_rows > 0 {
+                    return Err(format!(
+                        "Migration 52: runtime_hourly and runtime_turns both hold rows ({legacy_rows} legacy)"
+                    ));
+                }
+                tx.execute_batch(
+                    "DROP TABLE runtime_hourly;
+                     DROP INDEX IF EXISTS idx_runtime_hourly_source;",
+                )
+                .map_err(|e| format!("Migration 52 (drop replayed runtime table): {e}"))?;
+            } else {
+                tx.execute_batch(
+                    "ALTER TABLE runtime_hourly RENAME TO runtime_turns;
+                     ALTER TABLE runtime_turns RENAME COLUMN hour_utc TO turn_start_ms;
+                     DROP INDEX IF EXISTS idx_runtime_hourly_source;",
+                )
+                .map_err(|e| format!("Migration 52 (rename runtime rollup): {e}"))?;
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_runtime_turns_source
+                     ON runtime_turns(provider, source_key);
+                 CREATE INDEX IF NOT EXISTS idx_runtime_turns_end
+                     ON runtime_turns(last_turn_end_ms);",
+            )
+            .map_err(|e| format!("Migration 52 (runtime turn indexes): {e}"))?;
+            tx.commit()
+                .map_err(|e| format!("Migration 52 (rename runtime rollup commit): {e}"))?;
+        }
+
         // Migration 38 removes migration 31's abandoned project rename
         // registry. Migration 31 remains unchanged for databases that already
         // recorded it; this follow-up applies safely to every upgrade path.
@@ -10345,7 +10366,7 @@ impl Storage {
                     "skill_usages",
                     "hook_invocations",
                     "retention_daily_aggregates",
-                    "runtime_hourly",
+                    "runtime_turns",
                     "runtime_turn_state",
                     "model_usage_observations",
                     "model_usage_hourly",
@@ -10797,6 +10818,95 @@ impl Storage {
                 .map_err(|error| format!("Migration 51 commit: {error}"))?;
         }
 
+        if current_version < 52 {
+            let tx = conn
+                .transaction()
+                .map_err(|error| format!("Migration 52 begin: {error}"))?;
+            // Every retained transcript re-parses once, per source and
+            // resumably as in migration 51, to pick up Pi sub-agent lineage and
+            // the wait event kinds. Runtime then rebuilds as per-turn rows
+            // under the new fold; pruned legacy hour rows stay authoritative.
+            tx.execute(
+                "UPDATE transcript_analytics_sources
+                 SET mtime_ns = NULL, size_bytes = NULL, content_sha256 = NULL
+                 WHERE source_kind = 'transcript'
+                   AND processing_status != 'suppressed' AND suppressed_sha256 IS NULL",
+                [],
+            )
+            .map_err(|error| format!("Migration 52 transcript replay: {error}"))?;
+            let mut reset = 0_usize;
+            for statement in [
+                "DELETE FROM runtime_turns WHERE raw_pruned = 0",
+                "DELETE FROM runtime_turn_state",
+                "UPDATE rollup_meta
+                 SET runtime_backfill_status = 'pending',
+                     runtime_backfill_done_through_rowid = NULL
+                 WHERE id = 1
+                   AND (runtime_backfill_status != 'pending'
+                        OR runtime_backfill_done_through_rowid IS NOT NULL)",
+            ] {
+                reset += tx
+                    .execute(statement, [])
+                    .map_err(|error| format!("Migration 52 runtime rebuild reset: {error}"))?;
+            }
+            if reset > 0 {
+                bump_rollup_generation_in_transaction(&tx)?;
+            }
+            // Runtime backfill only folds transcript sources, so live sources
+            // refold here and seal at their recorded close.
+            let live_sources = {
+                let mut statement = tx
+                    .prepare(
+                        "SELECT source.provider, source.analytics_session_id,
+                                source.source_key,
+                                COALESCE(source.chain_id, source.analytics_session_id),
+                                live.closed_at_ms
+                         FROM transcript_analytics_sources AS source
+                         LEFT JOIN live_analytics_sessions AS live
+                           ON live.provider = source.provider
+                          AND live.session_id = source.analytics_session_id
+                         WHERE source.source_kind = 'live'
+                           AND source.analytics_session_id IS NOT NULL",
+                    )
+                    .map_err(|error| format!("Migration 52 live sources: {error}"))?;
+                statement
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, Option<i64>>(4)?,
+                        ))
+                    })
+                    .map_err(|error| format!("Migration 52 query live sources: {error}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| format!("Migration 52 read live sources: {error}"))?
+            };
+            for (provider, session_id, source_key, chain_id, closed_at_ms) in live_sources {
+                refold_runtime_source_identity(
+                    &tx,
+                    &provider,
+                    &source_key,
+                    &session_id,
+                    &chain_id,
+                )?;
+                if let Some(closed_at_ms) = closed_at_ms {
+                    seal_runtime_open_turn(
+                        &tx,
+                        &provider,
+                        &source_key,
+                        closed_at_ms.saturating_add(1),
+                        false,
+                    )?;
+                }
+            }
+            tx.execute("INSERT INTO schema_version (version) VALUES (52)", [])
+                .map_err(|error| format!("Migration 52 record: {error}"))?;
+            tx.commit()
+                .map_err(|error| format!("Migration 52 commit: {error}"))?;
+        }
+
         report_migration_progress(
             progress,
             "finalizing",
@@ -11014,7 +11124,7 @@ impl Storage {
             )
             .map_err(|error| format!("Read runtime rollup rebuild state: {error}"))?;
         let deleted_rollups = tx
-            .execute("DELETE FROM runtime_hourly WHERE raw_pruned = 0", [])
+            .execute("DELETE FROM runtime_turns WHERE raw_pruned = 0", [])
             .map_err(|error| format!("Clear raw-backed runtime rollup rows: {error}"))?;
         let deleted_states = tx
             .execute("DELETE FROM runtime_turn_state", [])
@@ -17100,9 +17210,12 @@ impl Storage {
 
     /// Merge durable Pi lifetime agents with the current live rail. Durable
     /// children never reappear in `observed_agents`; it is current-only.
+    /// Children in `retained_agents` are left to their retained chains, which
+    /// the caller adds afterwards, so no child is counted twice.
     fn merge_pi_lifetime_agents(
         row: &mut SessionBreakdown,
         durable_agents: &HashMap<String, Option<f64>>,
+        retained_agents: &HashSet<&str>,
     ) {
         let prior_agent_runtime = row.agent_runtime_secs;
         let mut runtime_by_agent = durable_agents.clone();
@@ -17118,16 +17231,34 @@ impl Storage {
                     .or_insert(agent.runtime_secs);
             }
         }
+        let merged_agents = runtime_by_agent.len();
+        runtime_by_agent.retain(|agent_id, _| !retained_agents.contains(agent_id.as_str()));
+        // The pushed total may include retained children, so it is only a
+        // fallback when none were set aside.
+        let fallback_runtime = (runtime_by_agent.len() == merged_agents)
+            .then_some(prior_agent_runtime)
+            .flatten();
         let agent_runtime_secs = runtime_by_agent
             .values()
             .copied()
             .flatten()
             .reduce(|total, runtime| total + runtime)
-            .or(prior_agent_runtime);
+            .or(fallback_runtime);
         let family_without_agents = row
             .active_runtime_secs
             .map(|runtime| runtime - prior_agent_runtime.unwrap_or(0.0));
 
+        // Each live child pushed one unit of accrual rate; a retained one
+        // accrues through its own chain instead.
+        let retained_live = row
+            .observed_agents
+            .iter()
+            .flatten()
+            .filter(|agent| {
+                agent.runtime_active && retained_agents.contains(agent.agent_id.as_str())
+            })
+            .count();
+        row.active_runtime_rate = (row.active_runtime_rate - retained_live as f64).max(0.0);
         row.agent_count = i64::try_from(runtime_by_agent.len()).ok();
         row.agent_runtime_secs = agent_runtime_secs;
         row.active_runtime_secs = match (family_without_agents, agent_runtime_secs) {
@@ -17161,18 +17292,6 @@ impl Storage {
         let now = query_now();
         let now_ms = now.timestamp_millis();
         let pi_lifetime_agents = self.pi_lifetime_agents(rows)?;
-        for row in rows.iter_mut() {
-            if row.provider != IntegrationProvider::Pi.as_str() {
-                continue;
-            }
-            let Some(hostname) = crate::live_tracker::normalize_observed_hostname(&row.hostname)
-            else {
-                continue;
-            };
-            if let Some(agents) = pi_lifetime_agents.get(&(hostname, row.session_id.clone())) {
-                Self::merge_pi_lifetime_agents(row, agents);
-            }
-        }
         let mut by_chain = HashMap::<ChainKey, ChainRuntime>::new();
         let mut conn = self.open_view_reader()?;
         let tx = conn
@@ -17231,8 +17350,8 @@ impl Storage {
                         LIMIT 1
                     ) END
              FROM sources
-             LEFT JOIN runtime_hourly AS rollup
-                  INDEXED BY idx_runtime_hourly_source
+             LEFT JOIN runtime_turns AS rollup
+                  INDEXED BY idx_runtime_turns_source
                ON rollup.provider = sources.provider
               AND rollup.source_key = sources.source_key
              LEFT JOIN runtime_turn_state AS state
@@ -17314,6 +17433,37 @@ impl Storage {
         tx.commit()
             .map_err(|error| format!("Commit session runtime read snapshot: {error}"))?;
 
+        for row in rows.iter_mut() {
+            if row.provider != IntegrationProvider::Pi.as_str() {
+                continue;
+            }
+            let Some(hostname) = crate::live_tracker::normalize_observed_hostname(&row.hostname)
+            else {
+                continue;
+            };
+            // A Pi child with a retained chain is measured below; lifecycle
+            // and live baselines only stand in for children without one.
+            let retained_agents = by_chain
+                .iter()
+                .filter(|((provider, session_id, _, chain_hostname), chain)| {
+                    runtime_complete
+                        && chain.is_sidechain
+                        && provider == &row.provider
+                        && session_id == &row.session_id
+                        && chain_hostname == &row.hostname
+                })
+                .map(|((_, _, chain_id, _), _)| chain_id.as_str())
+                .collect::<HashSet<_>>();
+            let durable_agents = pi_lifetime_agents.get(&(hostname, row.session_id.clone()));
+            if durable_agents.is_some() || !retained_agents.is_empty() {
+                Self::merge_pi_lifetime_agents(
+                    row,
+                    durable_agents.unwrap_or(&HashMap::new()),
+                    &retained_agents,
+                );
+            }
+        }
+
         for row in rows {
             let pushed_active_runtime = row.active_runtime_secs;
             let pushed_agent_count = row.agent_count;
@@ -17351,10 +17501,12 @@ impl Storage {
                 let mut seconds = chain.finalized_secs;
                 let mut rate = 0.0_f64;
                 if let Some((start_ms, last_ms, kind)) = &chain.open_tail {
-                    let ceiling_ms = last_ms.saturating_add(if kind == "asst_tool_use" {
-                        RUNTIME_TOOL_WAIT_MAX_MS
-                    } else {
-                        RUNTIME_IDLE_THRESHOLD_MS
+                    // A parent waiting on a sub-agent accrues nothing: the
+                    // child's own chain carries that time.
+                    let ceiling_ms = last_ms.saturating_add(match kind.as_str() {
+                        "asst_tool_use" => RUNTIME_TOOL_WAIT_MAX_MS,
+                        "asst_agent_wait" => 0,
+                        _ => RUNTIME_IDLE_THRESHOLD_MS,
                     });
                     let end_ms = through_ms
                         .map(|through_ms| through_ms.min(ceiling_ms))
@@ -22585,33 +22737,32 @@ impl Storage {
 
     /// Compute LLM runtime stats. `scope` controls whether sub-agent
     /// (`is_sidechain = 1`) rows are folded in:
-    /// * `None` or `Some("all")`: include parent + sub-agent rows (default,
-    ///   matches pre-Wave-2 behavior since sub-agent rows used to not exist).
-    /// * `Some("parent_only")`: filter out sub-agent rows for the legacy
-    ///   "parent transcript only" view.
+    /// * `None` or `Some("all")`: include parent + sub-agent rows.
+    /// * `Some("parent_only")`: filter out sub-agent rows.
     ///
-    /// Feature 008 rewrites this to source from `session_events` and to
-    /// implement the active-interval semantics specified in
-    /// specs/008-runtime-redesign/contracts/llm-runtime-stats.md
-    /// (STAT-1..STAT-7). A "logical turn" is a contiguous run of events
-    /// on a single native chain `(provider, chain_id)` where every
-    /// between-event gap is either <= IDLE_THRESHOLD_SECS or a tool-loop
-    /// gap (asst_tool_use -> user_tool_result) up to TOOL_WAIT_MAX_SECS.
+    /// Runtime is the sum of per-chain logical turns clipped to the window
+    /// (specs/008-runtime-redesign/contracts/llm-runtime-stats.md). Turn
+    /// boundaries come from [`runtime_turn_end_between`] and open tails from
+    /// [`runtime_open_turn_end`], so parallel chains add up while a wait on a
+    /// sub-agent or a person is not this chain's work.
     // @lat: [[backend#Database#Schema#Code and Runtime Metrics]]
     pub fn get_llm_runtime_stats(
         &self,
         range: &str,
         scope: Option<&str>,
     ) -> Result<LlmRuntimeStats, String> {
-        const IDLE_THRESHOLD_SECS: f64 = 300.0; // 5 minutes (R-B)
-        const TOOL_WAIT_MAX_SECS: f64 = 21_600.0; // 6 hours (R-B safety ceiling)
-
         let now = query_now();
         let from = now - range_to_duration(range);
-        let from_str = from.to_rfc3339();
+        let from_ms = from.timestamp_millis();
+        let now_ms = now.timestamp_millis();
         let parent_only = matches!(scope, Some("parent_only"));
-        let window_start_ms =
-            from.timestamp_millis().div_euclid(MODEL_ROLLUP_HOUR_MS) * MODEL_ROLLUP_HOUR_MS;
+        // A turn reaching into the window has an event at most one tool-wait
+        // cap before it, so this lookback finds every turn the window clips.
+        let lookback_str = DateTime::<Utc>::from_timestamp_millis(
+            from_ms.saturating_sub(RUNTIME_TOOL_WAIT_MAX_MS),
+        )
+        .ok_or_else(|| "Runtime window start is outside the supported range".to_string())?
+        .to_rfc3339();
 
         struct RuntimeEventRow {
             timestamp: String,
@@ -22631,7 +22782,7 @@ impl Storage {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
                 .map_err(|error| format!("Begin runtime stats read snapshot: {error}"))?;
             let result = if let Some(rows) =
-                read_completed_runtime_rollup_rows(&tx, window_start_ms, parent_only)?
+                read_completed_runtime_rollup_rows(&tx, from_ms, now_ms, parent_only)?
             {
                 RuntimeQueryRows::Rollup(rows)
             } else {
@@ -22658,7 +22809,7 @@ impl Storage {
                         .prepare_cached(sql)
                         .map_err(|e| format!("Prepare runtime query: {e}"))?;
                     let rows = stmt
-                        .query_map(params![from_str], |row| {
+                        .query_map(params![lookback_str], |row| {
                             Ok(RuntimeEventRow {
                                 timestamp: row.get(0)?,
                                 kind: row.get(1)?,
@@ -22685,162 +22836,67 @@ impl Storage {
             RuntimeQueryRows::Events(events) => events,
         };
 
-        let range_secs = range_to_duration(range).num_seconds() as f64;
-        let bucket_secs = range_secs / 7.0;
-        let from_epoch_ms = from.timestamp_millis() as f64;
-        // STAT-4 + R-B: tool-wait gaps realize at most up to `now`. The
-        // ceiling is the smaller of `prev_ms + TOOL_WAIT_MAX_SECS` and
-        // `now_ms`, so a realized turn never credits wall-clock time that
-        // has not elapsed yet (e.g., when prev_ms is < 6h before now).
-        let now_ms = now.timestamp_millis() as f64;
-
-        let mut total_runtime_secs: f64 = 0.0;
-        let mut turn_count: i64 = 0;
-        let mut sessions: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
-        let mut bucket_sums: [f64; 7] = [0.0; 7];
-
-        // Walker state: a "chain" is (provider, chain_id). `session_id`
-        // remains the provider-qualified resolved-root identity used only
-        // for the distinct session count. We track the chain parts
-        // separately so detecting a change does not require formatting a
-        // composite key on every row — a hot path on large event queries.
-        // turn_start_ms holds the first event in the current logical turn;
-        // prev_ms / prev_kind capture the most recent event on the chain.
-        let mut cur_provider: Option<String> = None;
-        let mut cur_chain_id: Option<String> = None;
-        let mut turn_start_ms: f64 = 0.0;
-        let mut prev_ms: f64 = 0.0;
-        let mut prev_kind: Option<String> = None;
-
-        // STAT-5: flush a finalized turn into the aggregates, distributing
-        // its duration into a single sparkline bucket keyed off the turn's
-        // start. (Whole-turn assignment matches the prior implementation;
-        // bucket overlap proration is reserved for a future enhancement
-        // once we have multi-bucket coverage tests.)
-        let flush_turn = |start_ms: f64,
-                          end_ms: f64,
-                          total: &mut f64,
-                          count: &mut i64,
-                          buckets: &mut [f64; 7],
-                          from_ep: f64,
-                          bkt_secs: f64| {
-            let dur = ((end_ms - start_ms) / 1000.0).max(0.0);
-            if dur > 0.0 {
-                *total += dur;
-                *count += 1;
-                let offset_ms = start_ms - from_ep;
-                let bucket = ((offset_ms / 1000.0) / bkt_secs).max(0.0) as usize;
-                buckets[bucket.min(6)] += dur;
-            }
+        // Fold each native chain `(provider, chain_id)` exactly as the stored
+        // turns are folded, then let the shared shaper clip it to the window.
+        // `session_id` is the provider-qualified resolved root, so a parent
+        // and its sub-agents count as one session (STAT-6).
+        let mut rows = CompletedRuntimeRollupRows {
+            rollups: Vec::new(),
+            open_tails: Vec::new(),
         };
-
-        for row in events {
-            let ts = match DateTime::parse_from_rfc3339(&row.timestamp) {
-                Ok(t) => t,
-                Err(_) => continue,
+        let mut chain = Vec::<PersistedRuntimeEvent>::new();
+        let mut chain_key: Option<(String, String, String)> = None;
+        let mut flush = |key: Option<(String, String, String)>,
+                         chain: &mut Vec<PersistedRuntimeEvent>| {
+            let Some((provider, _, session_id)) = key else {
+                return;
             };
-            let ms = ts.timestamp_millis() as f64;
-            // STAT-3: chain identity is (provider, chain_id).
-            // Compare slices first to avoid allocating a composite key
-            // on every row; the borrow ends before we move the owned
-            // strings into the trackers below.
-            let chain_changed = cur_provider.as_deref() != Some(row.provider.as_str())
-                || cur_chain_id.as_deref() != Some(row.chain_id.as_str());
-
-            if chain_changed {
-                if cur_provider.is_some() {
-                    flush_turn(
-                        turn_start_ms,
-                        prev_ms,
-                        &mut total_runtime_secs,
-                        &mut turn_count,
-                        &mut bucket_sums,
-                        from_epoch_ms,
-                        bucket_secs,
-                    );
-                }
-                // STAT-6: session_count is keyed on the
-                // provider-qualified resolved root, so a parent and its
-                // sub-agents count as one session while equal ids from
-                // different providers remain separate.
-                sessions.insert((row.provider.clone(), row.session_id));
-                cur_provider = Some(row.provider);
-                cur_chain_id = Some(row.chain_id);
-                turn_start_ms = ms;
-            } else {
-                // STAT-4: classify the gap from the previous event.
-                let gap = (ms - prev_ms) / 1000.0;
-                let is_tool_loop_gap = matches!(prev_kind.as_deref(), Some("asst_tool_use"))
-                    && row.kind == "user_tool_result";
-                let counts_as_active = if is_tool_loop_gap {
-                    // Tool-loop gaps count up to the safety ceiling.
-                    gap <= TOOL_WAIT_MAX_SECS
-                } else {
-                    // Non-tool-loop gaps count only when <= idle threshold.
-                    gap <= IDLE_THRESHOLD_SECS
-                };
-
-                if !counts_as_active {
-                    // User-idle (or tool-loop over ceiling) gap exceeds
-                    // threshold: end the current turn at prev_ms and
-                    // begin a new one at the current row.
-                    let clamped_end_ms = if is_tool_loop_gap {
-                        // Closed tool waits are a pure function of the two
-                        // persisted events. Only the trailing open tool
-                        // wait below depends on the pinned/current clock.
-                        prev_ms + TOOL_WAIT_MAX_SECS * 1000.0
-                    } else {
-                        prev_ms
-                    };
-                    flush_turn(
-                        turn_start_ms,
-                        clamped_end_ms,
-                        &mut total_runtime_secs,
-                        &mut turn_count,
-                        &mut bucket_sums,
-                        from_epoch_ms,
-                        bucket_secs,
-                    );
-                    turn_start_ms = ms;
-                }
-                // else: the gap counts; current turn continues with
-                // turn_start_ms unchanged.
+            let fold = fold_persisted_runtime_events(chain);
+            rows.rollups
+                .extend(fold.turns.into_iter().map(|turn| RuntimeRollupStatsRow {
+                    provider: provider.clone(),
+                    session_id: session_id.clone(),
+                    turn_count: 1,
+                    runtime_secs: (turn.end_ms - turn.start_ms) as f64 / 1_000.0,
+                    start_ms: turn.start_ms,
+                    end_ms: turn.end_ms,
+                }));
+            if let (Some(turn_start_ms), Some(last_event_ms), Some(last_event_kind)) = (
+                fold.open_turn_started_ms,
+                fold.open_turn_last_ms,
+                fold.open_turn_last_kind,
+            ) {
+                rows.open_tails.push(RuntimeOpenTailStatsRow {
+                    turn_start_ms,
+                    provider,
+                    session_id,
+                    last_event_ms: Some(last_event_ms),
+                    last_event_kind: Some(last_event_kind),
+                    packed_last_event: None,
+                });
             }
-            prev_ms = ms;
-            prev_kind = Some(row.kind);
-        }
-        if cur_provider.is_some() {
-            let open_end_ms = if prev_kind.as_deref() == Some("asst_tool_use") {
-                (prev_ms + TOOL_WAIT_MAX_SECS * 1000.0).min(now_ms)
-            } else {
-                prev_ms
-            };
-            flush_turn(
-                turn_start_ms,
-                open_end_ms,
-                &mut total_runtime_secs,
-                &mut turn_count,
-                &mut bucket_sums,
-                from_epoch_ms,
-                bucket_secs,
-            );
-        }
-
-        // STAT-7: avg = total / count, 0 when empty window.
-        let avg_per_turn_secs = if turn_count > 0 {
-            total_runtime_secs / turn_count as f64
-        } else {
-            0.0
+            chain.clear();
         };
-
-        Ok(LlmRuntimeStats {
-            total_runtime_secs,
-            turn_count,
-            session_count: sessions.len() as i64,
-            avg_per_turn_secs,
-            sparkline: bucket_sums.to_vec(),
-        })
+        for (rowid, row) in (0_i64..).zip(events) {
+            let Ok(timestamp) = DateTime::parse_from_rfc3339(&row.timestamp) else {
+                continue;
+            };
+            let same_chain = chain_key.as_ref().is_some_and(|(provider, chain_id, _)| {
+                provider == &row.provider && chain_id == &row.chain_id
+            });
+            if !same_chain {
+                flush(chain_key.take(), &mut chain);
+                chain_key = Some((row.provider, row.chain_id, row.session_id));
+            }
+            chain.push(PersistedRuntimeEvent {
+                rowid,
+                timestamp_ms: timestamp.timestamp_millis(),
+                kind: row.kind,
+                retention_eligible: true,
+            });
+        }
+        flush(chain_key.take(), &mut chain);
+        shape_completed_runtime_rollup_stats(rows, from, now)
     }
 }
 
@@ -23536,12 +23592,14 @@ mod tests {
                 ),
                 1
             );
+            // Migration 52 then replays every unsuppressed transcript, so only
+            // the suppressed and live sources keep their fingerprints.
             assert_eq!(
                 scalar_count(
                     &conn,
                     "SELECT COUNT(*) FROM transcript_analytics_sources WHERE content_sha256 = 'old'"
                 ),
-                3
+                2
             );
         }
         assert_eq!(
@@ -29545,7 +29603,7 @@ mod tests {
             .query_row(
                 "SELECT COALESCE(SUM(runtime_secs), 0), open_turn_started_ms
                  FROM runtime_turn_state AS state
-                 LEFT JOIN runtime_hourly AS rollup
+                 LEFT JOIN runtime_turns AS rollup
                    ON rollup.provider = state.provider
                   AND rollup.source_key = state.source_key
                  WHERE state.provider = 'pi'
@@ -30050,7 +30108,7 @@ mod tests {
     #[test]
     #[ignore = "burst-shaped runtime ingest timing acceptance"]
     #[serial]
-    fn runtime_hourly_ingest_fold_burst_p95_stays_within_budget() {
+    fn runtime_turns_ingest_fold_burst_p95_stays_within_budget() {
         clear_env();
         const BURST_ROWS: usize = 6_000;
         const SAMPLES: usize = 25;
@@ -34497,18 +34555,17 @@ mod tests {
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
                     ))
                 },
             )
             .expect("read migrated source")
         };
-        assert_eq!(
-            source("codex-ok"),
-            ("stale".to_string(), 101, 201, "sha-ok".to_string())
-        );
+        // Migration 41 keeps last-good rows and only marks them stale; the
+        // later migration 52 replay is what clears every fingerprint.
+        assert_eq!(source("codex-ok"), ("stale".to_string(), None, None, None));
         assert_eq!(source("codex-suppressed").0, "suppressed");
         assert_eq!(source("codex-failed").0, "failed");
         assert_eq!(source("claude-ok").0, "ok");
@@ -35005,7 +35062,7 @@ mod tests {
         let assert_rollup_schema = |conn: &Connection| {
             for table in [
                 "model_usage_hourly",
-                "runtime_hourly",
+                "runtime_turns",
                 "runtime_turn_state",
                 "rollup_meta",
             ] {
@@ -35041,9 +35098,9 @@ mod tests {
                     ][..],
                 ),
                 (
-                    "runtime_hourly",
+                    "runtime_turns",
                     &[
-                        "hour_utc",
+                        "turn_start_ms",
                         "provider",
                         "source_key",
                         "session_id",
@@ -35086,7 +35143,8 @@ mod tests {
                 }
             }
             assert!(index_present(conn, "idx_model_usage_hourly_source"));
-            assert!(index_present(conn, "idx_runtime_hourly_source"));
+            assert!(index_present(conn, "idx_runtime_turns_source"));
+            assert!(index_present(conn, "idx_runtime_turns_end"));
 
             let meta: (i64, String, Option<i64>, String, Option<i64>) = conn
                 .query_row(
@@ -35125,10 +35183,7 @@ mod tests {
                 scalar_count(&conn, "SELECT COUNT(*) FROM model_usage_hourly"),
                 0
             );
-            assert_eq!(
-                scalar_count(&conn, "SELECT COUNT(*) FROM runtime_hourly"),
-                0
-            );
+            assert_eq!(scalar_count(&conn, "SELECT COUNT(*) FROM runtime_turns"), 0);
         }
         drop(fresh);
         clear_env();
@@ -35160,7 +35215,7 @@ mod tests {
                      'session-v36', 0, '2025-10-09T08:53:20Z', 'asst_text'
                  );
                  DROP TABLE model_usage_hourly;
-                 DROP TABLE runtime_hourly;
+                 DROP TABLE runtime_turns;
                  DROP TABLE runtime_turn_state;
                  DROP TABLE rollup_meta;
                  DELETE FROM schema_version WHERE version >= 37;",
@@ -35185,10 +35240,7 @@ mod tests {
                 scalar_count(&conn, "SELECT COUNT(*) FROM model_usage_hourly"),
                 0
             );
-            assert_eq!(
-                scalar_count(&conn, "SELECT COUNT(*) FROM runtime_hourly"),
-                0
-            );
+            assert_eq!(scalar_count(&conn, "SELECT COUNT(*) FROM runtime_turns"), 0);
             assert_eq!(
                 scalar_count(
                     &conn,
@@ -36835,11 +36887,11 @@ mod tests {
         let conn = storage.conn.lock().unwrap();
         let mut statement = conn
             .prepare(
-                "SELECT hour_utc, turn_count, runtime_secs,
+                "SELECT turn_start_ms, turn_count, runtime_secs,
                         first_turn_start_ms, last_turn_end_ms
-                 FROM runtime_hourly
+                 FROM runtime_turns
                  WHERE provider = 'claude' AND source_key = ?1
-                 ORDER BY hour_utc",
+                 ORDER BY turn_start_ms",
             )
             .expect("prepare runtime rollup rows");
         statement
@@ -36934,8 +36986,8 @@ mod tests {
         {
             let conn = storage.conn.lock().unwrap();
             conn.execute(
-                "INSERT INTO runtime_hourly (
-                     hour_utc, provider, source_key, session_id, turn_count,
+                "INSERT INTO runtime_turns (
+                     turn_start_ms, provider, source_key, session_id, turn_count,
                      runtime_secs, first_turn_start_ms, last_turn_end_ms,
                      raw_pruned
                  ) VALUES (0, 'claude', ?1, ?2, 1, 5.0, 1, 5001, 1)",
@@ -36980,22 +37032,25 @@ mod tests {
             vec![
                 (0, 1, 5.0, 1, 5001),
                 (
-                    DateTime::parse_from_rfc3339("2026-07-30T10:00:00Z")
-                        .expect("first hour")
-                        .timestamp_millis(),
-                    2,
-                    7_320.0,
                     base.timestamp_millis(),
+                    1,
+                    60.0,
+                    base.timestamp_millis(),
+                    base.timestamp_millis() + 60_000,
+                ),
+                (
+                    base.timestamp_millis() + 660_000,
+                    1,
+                    7_260.0,
+                    base.timestamp_millis() + 660_000,
                     base.timestamp_millis() + 7_920_000,
                 ),
                 (
-                    DateTime::parse_from_rfc3339("2026-07-30T13:00:00Z")
-                        .expect("tool hour")
-                        .timestamp_millis(),
-                    1,
-                    21_600.0,
                     base.timestamp_millis() + 10_500_000,
-                    base.timestamp_millis() + 32_100_000,
+                    1,
+                    10_800.0,
+                    base.timestamp_millis() + 10_500_000,
+                    base.timestamp_millis() + 21_300_000,
                 ),
             ]
         );
@@ -37243,9 +37298,7 @@ mod tests {
             ))
             .expect("replace source while runtime backfill is running");
         let expected = vec![(
-            DateTime::parse_from_rfc3339("2026-07-30T10:00:00Z")
-                .expect("replacement hour")
-                .timestamp_millis(),
+            base.timestamp_millis(),
             1,
             20.0,
             base.timestamp_millis(),
@@ -37322,9 +37375,7 @@ mod tests {
         let replacement_events = vec![(at(0), user), (at(20), assistant), (at(620), user)];
         let replacement = runtime_snapshot(&replacement_spec, &replacement_events);
         let expected_replacement = vec![(
-            DateTime::parse_from_rfc3339("2026-07-30T10:00:00Z")
-                .expect("runtime replacement hour")
-                .timestamp_millis(),
+            base.timestamp_millis(),
             1,
             20.0,
             base.timestamp_millis(),
@@ -37568,9 +37619,7 @@ mod tests {
         assert_eq!(
             runtime_rollup_rows(&storage, spec.source_key),
             vec![(
-                DateTime::parse_from_rfc3339("2026-07-30T10:00:00Z")
-                    .expect("runtime hour")
-                    .timestamp_millis(),
+                base.timestamp_millis(),
                 1,
                 60.0,
                 base.timestamp_millis(),
@@ -37958,7 +38007,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .query_row(
-                    "SELECT COUNT(*) FROM runtime_hourly
+                    "SELECT COUNT(*) FROM runtime_turns
                      WHERE provider = 'pi' AND source_key = ?1",
                     params![pi_source_key("remote-host", "pi-live").expect("canonical Pi source")],
                     |row| row.get::<_, i64>(0),
@@ -38378,7 +38427,7 @@ mod tests {
             // Ordinary idle closes that turn at the persisted tool result.
             (at(8_520), user),
             (at(10_500), tool_use),
-            // Seven-hour tool wait closes at the six-hour ceiling.
+            // Seven-hour tool wait closes at the three-hour cap.
             (at(35_700), tool_result),
         ];
         let snapshot = runtime_snapshot(&spec, &events);
@@ -38386,25 +38435,23 @@ mod tests {
             .replace_transcript_analytics_snapshot(&snapshot)
             .expect("initial runtime replacement");
 
+        // One row per closed turn, keyed and bounded by the turn itself.
         let base_ms = base.timestamp_millis();
         let expected = vec![
+            (base_ms, 1, 60.0, base_ms, base_ms + 60_000),
             (
-                DateTime::parse_from_rfc3339("2026-07-30T10:00:00Z")
-                    .expect("first hour")
-                    .timestamp_millis(),
-                2,
-                7_320.0,
-                base_ms,
+                base_ms + 660_000,
+                1,
+                7_260.0,
+                base_ms + 660_000,
                 base_ms + 7_920_000,
             ),
             (
-                DateTime::parse_from_rfc3339("2026-07-30T13:00:00Z")
-                    .expect("tool wait hour")
-                    .timestamp_millis(),
-                1,
-                21_600.0,
                 base_ms + 10_500_000,
-                base_ms + 32_100_000,
+                1,
+                10_800.0,
+                base_ms + 10_500_000,
+                base_ms + 21_300_000,
             ),
         ];
         assert_eq!(runtime_rollup_rows(&storage, spec.source_key), expected);
@@ -38468,15 +38515,7 @@ mod tests {
             .expect("changed runtime replacement");
         assert_eq!(
             runtime_rollup_rows(&storage, spec.source_key),
-            vec![(
-                DateTime::parse_from_rfc3339("2026-07-30T10:00:00Z")
-                    .expect("replacement hour")
-                    .timestamp_millis(),
-                1,
-                20.0,
-                base_ms,
-                base_ms + 20_000,
-            )],
+            vec![(base_ms, 1, 20.0, base_ms, base_ms + 20_000)],
             "replacement rollup must equal a fresh fold of current raw rows"
         );
         let before_failed_replacement = runtime_rollup_rows(&storage, spec.source_key);
@@ -38519,6 +38558,144 @@ mod tests {
                 base_ms + 620_000
             );
         }
+        clear_env();
+    }
+
+    // @lat: [[runtime-rollup-tests#Runtime Rollup Test Specs#Waits On People And Sub-Agents]]
+    #[test]
+    fn runtime_fold_excludes_sub_agent_waits_and_idles_human_waits() {
+        let event = |rowid: i64, seconds: i64, kind: &str| PersistedRuntimeEvent {
+            rowid,
+            timestamp_ms: seconds * 1_000,
+            kind: kind.to_string(),
+            retention_eligible: true,
+        };
+        let events = [
+            event(1, 0, "user_text"),
+            // The parent waits an hour on a sub-agent: none of it is its work.
+            event(2, 10, "asst_agent_wait"),
+            event(3, 3_600, "user_tool_result"),
+            event(4, 3_610, "asst_text"),
+            // A one-minute answer is within the idle rule and continues.
+            event(5, 3_700, "asst_human_wait"),
+            event(6, 3_760, "user_tool_result"),
+            // A thirty-minute answer is idle time, not a tool wait.
+            event(7, 3_770, "asst_human_wait"),
+            event(8, 5_570, "user_tool_result"),
+            event(9, 5_580, "asst_text"),
+        ];
+        let fold = fold_persisted_runtime_events(&events);
+        assert_eq!(
+            fold.turns,
+            vec![
+                PreparedRuntimeTurn {
+                    start_ms: 0,
+                    end_ms: 10_000,
+                },
+                PreparedRuntimeTurn {
+                    start_ms: 3_600_000,
+                    end_ms: 3_770_000,
+                },
+            ]
+        );
+        assert_eq!(fold.open_turn_started_ms, Some(5_570_000));
+    }
+
+    // @lat: [[runtime-rollup-tests#Runtime Rollup Test Specs#Abandoned Tool Call]]
+    #[test]
+    fn abandoned_tool_call_is_credited_only_while_it_may_run() {
+        let hour = 3_600_000;
+        assert_eq!(runtime_open_turn_end("asst_tool_use", 0, hour), hour);
+        assert_eq!(
+            runtime_open_turn_end("asst_tool_use", 0, 3 * hour - 1),
+            3 * hour - 1
+        );
+        assert_eq!(runtime_open_turn_end("asst_tool_use", 0, 3 * hour), 0);
+        assert_eq!(runtime_open_turn_end("asst_tool_use", 0, 10 * hour), 0);
+        assert_eq!(runtime_open_turn_end("asst_text", 0, hour), 0);
+
+        // Retention waits out the cap, then keeps the zero credit.
+        assert_eq!(
+            runtime_sealed_turn_end("asst_tool_use", 0, 2 * hour, false),
+            None
+        );
+        assert_eq!(
+            runtime_sealed_turn_end("asst_tool_use", 0, 3 * hour, false),
+            Some(0)
+        );
+        // A session close bounds the pending call, and the cap still applies.
+        assert_eq!(
+            runtime_sealed_turn_end("asst_tool_use", 0, hour / 2, true),
+            Some(hour / 2)
+        );
+        assert_eq!(
+            runtime_sealed_turn_end("asst_tool_use", 0, 5 * hour, true),
+            Some(3 * hour)
+        );
+        assert_eq!(runtime_sealed_turn_end("asst_text", hour, 0, true), None);
+        assert_eq!(
+            runtime_sealed_turn_end("asst_text", hour, 2 * hour, false),
+            Some(hour)
+        );
+    }
+
+    // @lat: [[runtime-rollup-tests#Runtime Rollup Test Specs#Exact Window Clipping]]
+    #[test]
+    #[serial]
+    fn runtime_window_clips_turns_straddling_its_start() {
+        clear_env();
+        let dir = TempDir::new().expect("tempdir");
+        let storage = init_storage_in(&dir);
+        let base = DateTime::parse_from_rfc3339("2026-07-30T10:05:00Z").expect("base time");
+        let at = |seconds: i64| (base + chrono::Duration::seconds(seconds)).to_rfc3339();
+        let spec = TranscriptSourceSpec {
+            provider: IntegrationProvider::Claude,
+            source_root_key: "root-runtime-window",
+            source_key: "runtime-window-source",
+            session_id: "runtime-window-session",
+            generation: 1,
+            marker: "runtime-window",
+            rows: 0,
+        };
+        // One turn from 0 to 7,300 s, held together by a two-hour tool wait,
+        // then idle long enough to close it.
+        let events = vec![
+            (at(0), crate::sessions::SessionEventKind::UserText),
+            (at(60), crate::sessions::SessionEventKind::AsstToolUse),
+            (at(7_260), crate::sessions::SessionEventKind::UserToolResult),
+            (at(7_300), crate::sessions::SessionEventKind::AsstText),
+            (at(8_000), crate::sessions::SessionEventKind::UserText),
+        ];
+        storage
+            .replace_transcript_analytics_snapshot(&runtime_snapshot(&spec, &events))
+            .expect("seed straddling runtime source");
+        // The 1h window starts at 4,500 s, inside the turn.
+        let now = (base + chrono::Duration::seconds(8_100)).with_timezone(&Utc);
+        let read = |range: &str| {
+            with_pinned_query_now(now, || {
+                storage
+                    .get_llm_runtime_stats(range, None)
+                    .expect("runtime stats")
+            })
+        };
+        let assert_window = |stats: &LlmRuntimeStats, total: f64| {
+            assert!((stats.total_runtime_secs - total).abs() < 1e-6, "{stats:?}");
+            assert_eq!(stats.turn_count, 1);
+            assert_eq!(stats.session_count, 1);
+            assert!((stats.sparkline.iter().sum::<f64>() - total).abs() < 1e-6);
+        };
+
+        let raw_hour = read("1h");
+        assert_window(&raw_hour, 2_800.0);
+        assert_window(&read("24h"), 7_300.0);
+
+        storage
+            .run_runtime_rollup_backfill()
+            .expect("complete runtime backfill");
+        let stored_hour = read("1h");
+        assert_window(&stored_hour, 2_800.0);
+        assert_eq!(stored_hour.sparkline, raw_hour.sparkline);
+        assert_window(&read("24h"), 7_300.0);
         clear_env();
     }
 
@@ -38696,7 +38873,7 @@ mod tests {
             .lock()
             .unwrap()
             .execute(
-                "DELETE FROM runtime_hourly
+                "DELETE FROM runtime_turns
                  WHERE provider = 'claude' AND source_key = ?1",
                 params![spec.source_key],
             )
@@ -38849,7 +39026,7 @@ mod tests {
             );
             assert_eq!(
                 conn.query_row(
-                    "SELECT raw_pruned FROM runtime_hourly
+                    "SELECT raw_pruned FROM runtime_turns
                      WHERE provider = 'claude' AND source_key = ?1",
                     params![runtime_spec.source_key],
                     |row| row.get::<_, i64>(0),

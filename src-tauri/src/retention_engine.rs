@@ -64,7 +64,8 @@ use crate::retention::{
     RetentionAuditRecord, RetentionRunStatus, RetentionTableCounts, is_conforming_timestamp,
 };
 use crate::storage::{
-    Storage, seal_runtime_open_turn_for_retention, verify_runtime_rollup_source_coverage,
+    RUNTIME_TOOL_WAIT_MAX_MS, Storage, seal_runtime_open_turn_for_retention,
+    verify_runtime_rollup_source_coverage,
 };
 
 /// Rows deleted per chunk transaction.
@@ -584,8 +585,10 @@ pub(crate) fn available_disk_space(_path: &Path) -> Result<u64, String> {
 /// symmetry with the insert filter: a row this scan refuses to delete is a row
 /// the insert filter must refuse to suppress.
 fn doomed_scan_sql(target: RetentionTarget) -> String {
-    // Both interpolated fragments are compile-time constants owned by
-    // `RetentionTarget`; nothing caller-supplied reaches the SQL text.
+    // Every interpolated fragment is a compile-time constant owned by
+    // `RetentionTarget` or the runtime fold; nothing caller-supplied reaches
+    // the SQL text.
+    let tool_wait_hours = RUNTIME_TOOL_WAIT_MAX_MS / 3_600_000;
     match target {
         RetentionTarget::ModelUsageObservations => format!(
             "CREATE TEMP TABLE {} AS
@@ -626,7 +629,7 @@ fn doomed_scan_sql(target: RetentionTarget) -> String {
                                      ORDER BY latest.timestamp DESC, latest.rowid DESC
                                      LIMIT 1
                                  )
-                                 AND julianday(tail.timestamp, '+6 hours')
+                                 AND julianday(tail.timestamp, '+{tool_wait_hours} hours')
                                      > julianday(?1)
                              )
                          )
@@ -1349,7 +1352,7 @@ fn prepare_runtime_rollup_prune(
 
     let marked = tx.execute(
         &format!(
-            "UPDATE runtime_hourly AS rollup
+            "UPDATE runtime_turns AS rollup
              SET raw_pruned = 1
              WHERE raw_pruned = 0
                AND rollup.first_turn_start_ms < ?2

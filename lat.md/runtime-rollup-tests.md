@@ -10,7 +10,31 @@ Runtime rollup tests pin deterministic closed-turn folding, source replacement a
 
 Persisted event gaps must produce stable closed turns and exact source replacement folds without leaving partial raw, rollup, state, or generation changes.
 
-The fixture covers 5-minute continuity, ordinary idle closure, tool waits below and above 6 hours, start-hour attribution, the finalized bookmark, the open turn, exact re-ingest, and rollback after a late registry failure.
+The fixture covers 5-minute continuity, ordinary idle closure, tool waits below and above the 3-hour cap, one stored row per closed turn, the finalized bookmark, the open turn, exact re-ingest, and rollback after a late registry failure.
+
+## Waits On People And Sub-Agents
+
+A wait on a sub-agent must contribute nothing to the waiting chain, while a wait on a person follows the 5-minute idle rule instead of the tool-wait allowance.
+
+Classification keeps any ordinary tool call a tool wait, ranks a person's question above an agent wait, and turns tool calls on a Pi `error` or `aborted` message into model output, because Pi never executes them.
+
+## Abandoned Tool Call
+
+A trailing tool call is credited only while it may still be running: through the query time inside the 3-hour cap, then nothing once the cap passes without a result.
+
+Retention sealing keeps that zero credit, while sealing at a recorded session close credits the pending call through the close.
+
+## Exact Window Clipping
+
+Window reads must clip every stored and open turn to the exact window, so a turn straddling the window start contributes only its share and the sparkline buckets sum to the total.
+
+The completed per-turn read and the raw fallback agree on the same fixture.
+
+## Retained Pi Sub-Agent Lineage
+
+A retained Pi transcript at the pi-subagents child layout must resolve as a sidechain of the parent its directory names, so its runtime joins that parent's session instead of counting as a separate session.
+
+Flat sessions, a parent naming itself, and look-alike paths with a malformed timestamp, parent id, or run directory stay independent roots.
 
 ## Runtime Fold Burst Budget
 
@@ -36,7 +60,7 @@ Source-less Pi rows do not claim per-session or agent runtime coverage; absent r
 
 ## Pi Runtime Turn Boundaries
 
-Pi tool execution pairs preserve the six-hour tool-wait window without becoming response boundaries; completed long turns yield one response and interrupted turns yield none.
+Pi tool execution pairs preserve the three-hour tool-wait window without becoming response boundaries; completed long turns yield one response and interrupted turns yield none.
 
 ## Runtime Backfill Empty Completion
 

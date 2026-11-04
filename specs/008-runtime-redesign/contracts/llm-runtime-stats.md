@@ -123,3 +123,22 @@ Obligations:
 - `Sparkline bucket sum equals total_runtime_secs`
 - `Empty window returns total=0, turn_count=0, session_count=0, avg=0`
 - `Sub-agent chain is counted as part of the same session_count`
+
+## Amendment: waits, abandoned calls, and exact windows
+
+These rules supersede STAT-1, STAT-4, and STAT-5 where they differ.
+`lat.md/backend.md` (Code and Runtime Metrics) is the current reference.
+
+- The tool-wait ceiling is 3 hours. Observed machine tool waits stay under
+  about 2.5 hours; the longer gaps were waits on people or abandoned calls.
+- A tool call that only waits for a sub-agent (`asst_agent_wait`) always
+  ends the waiting chain's turn, because the sub-agent's own chain counts
+  that time. A call that only waits for a person (`asst_human_wait`) follows
+  the 5-minute idle rule. Parallel sub-agents still add up.
+- A trailing tool call with no result counts only while it may still be
+  running, up to the ceiling. After that it counts nothing. A recorded
+  session close bounds it instead.
+- Each turn is clipped to the exact window and spread over the sparkline
+  buckets by overlap, so `sum(sparkline) == total_runtime_secs` still
+  holds. The window is no longer rounded down to the hour, and turns are
+  no longer credited wholly to the hour they start in.

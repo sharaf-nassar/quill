@@ -506,22 +506,31 @@ pub(crate) fn resolve_codex_native_identity(
     })
 }
 
-/// Resolve one persisted Pi source from its native session header.
+/// Resolve one persisted Pi source from its native session header and path.
+///
+/// A pi-subagents child is a sidechain of the parent named by its directory,
+/// and like a spawned Codex chain uses its own session id as `agent_id`.
 pub(crate) fn resolve_pi_native_identity(
     header: &crate::pi_session::PiSessionHeader,
+    path: &std::path::Path,
 ) -> Result<NativeChainIdentity, IdentityError> {
     let source_session_id = header.id.trim();
     if source_session_id.is_empty() {
         return Err(IdentityError::MissingNativeIdentity);
     }
+    let parent_chain_id = crate::pi_session::pi_subagent_parent_session_id(path)
+        .filter(|parent| *parent != source_session_id)
+        .map(str::to_owned);
 
     Ok(NativeChainIdentity {
         provider: IntegrationProvider::Pi,
         source_session_id: source_session_id.to_owned(),
         chain_id: source_session_id.to_owned(),
-        parent_chain_id: None,
-        is_sidechain: false,
-        agent_id: None,
+        is_sidechain: parent_chain_id.is_some(),
+        agent_id: parent_chain_id
+            .is_some()
+            .then(|| source_session_id.to_owned()),
+        parent_chain_id,
         agent_nickname: None,
         cwd: (!header.cwd.trim().is_empty()).then(|| PathBuf::from(header.cwd.trim())),
     })
@@ -955,5 +964,60 @@ mod tests {
             resolve_codex_native_identity(&conflicting),
             Err(IdentityError::ConflictingNativeIdentity)
         ));
+    }
+
+    // @lat: [[runtime-rollup-tests#Runtime Rollup Test Specs#Retained Pi Sub-Agent Lineage]]
+    #[test]
+    fn pi_subagent_layout_resolves_a_sidechain_of_its_directory_parent() {
+        const PARENT: &str = "01a18fc2-9669-74d5-a1fd-4b295c8cf28b";
+        const CHILD: &str = "01a19ffd-00cc-7470-8511-f21b42bb4f1d";
+        let header = |id: &str| crate::pi_session::PiSessionHeader {
+            version: Some(3),
+            id: id.to_owned(),
+            timestamp: "2026-10-31T02:20:56.810Z".to_owned(),
+            cwd: "/work/cue".to_owned(),
+        };
+        let resolve = |id: &str, path: &str| {
+            observed_identity(
+                &resolve_pi_native_identity(&header(id), std::path::Path::new(path))
+                    .expect("Pi identity"),
+            )
+        };
+        let sessions = "/home/user/.pi/agent/sessions/--work-cue--";
+
+        let child = resolve_pi_native_identity(
+            &header(CHILD),
+            std::path::Path::new(&format!(
+                "{sessions}/2026-10-31T02-20-56-810Z_{PARENT}/a6fe884e/run-0/session.jsonl"
+            )),
+        )
+        .expect("child identity");
+        assert_eq!(
+            observed_identity(&child),
+            expect_identity(CHILD, Some(PARENT), true, Some("/work/cue"))
+        );
+        assert_eq!(child.agent_id.as_deref(), Some(CHILD));
+
+        for path in [
+            format!("{sessions}/2026-10-31T02-20-56-810Z_{PARENT}.jsonl"),
+            format!("{sessions}/2026-10-31T02-20-56Z_{PARENT}/run/run-0/session.jsonl"),
+            format!("{sessions}/2026-10-31T02-20-56-810Z_not-a-uuid/run/run-0/session.jsonl"),
+            format!("{sessions}/2026-10-31T02-20-56-810Z_{PARENT}/run/run-x/session.jsonl"),
+            format!("{sessions}/2026-10-31T02-20-56-810Z_{PARENT}/run/run-0/other.jsonl"),
+        ] {
+            assert_eq!(
+                resolve(CHILD, &path),
+                expect_identity(CHILD, None, false, Some("/work/cue")),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            resolve(
+                PARENT,
+                &format!("{sessions}/2026-10-31T02-20-56-810Z_{PARENT}/run/run-0/session.jsonl")
+            ),
+            expect_identity(PARENT, None, false, Some("/work/cue")),
+            "a session never parents itself"
+        );
     }
 }

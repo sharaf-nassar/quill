@@ -2596,9 +2596,10 @@ pub struct SkillLoad {
     pub cwd: String,
 }
 
-/// Event-kind classification used by the runtime-event pipeline. Five
-/// variants matching specs/008-runtime-redesign/contracts/session-events.md
-/// (EVT-CL-2..EVT-CL-5 and EVT-CX-1).
+/// Event-kind classification used by the runtime-event pipeline: the five
+/// variants of specs/008-runtime-redesign/contracts/session-events.md
+/// (EVT-CL-2..EVT-CL-5 and EVT-CX-1) plus two tool-call variants whose wait
+/// is not this chain's work.
 // @lat: [[backend#Database#Schema#Code and Runtime Metrics]]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionEventKind {
@@ -2607,7 +2608,35 @@ pub enum SessionEventKind {
     AsstText,
     AsstThinking,
     AsstToolUse,
+    /// Tool calls that only wait for a human answer. The wait follows the
+    /// ordinary idle rule instead of the long tool-wait allowance.
+    AsstHumanWait,
+    /// Tool calls that only wait for a sub-agent, whose own chain already
+    /// counts that time. The wait contributes nothing to this chain.
+    AsstAgentWait,
 }
+
+/// Tools that block on a person: Pi's question tools, Claude Code's
+/// `AskUserQuestion`, and Codex's `request_user_input`.
+const HUMAN_WAIT_TOOLS: &[&str] = &[
+    "ask_user_question",
+    "ask_user",
+    "AskUserQuestion",
+    "request_user_input",
+];
+
+/// Tools that block on another agent chain: pi-subagents' `subagent`,
+/// `subagent_wait`, and `contact_supervisor`, Claude Code's `Task`/`Agent`,
+/// and Codex's `wait_agent` (`wait` before it was renamed).
+const AGENT_WAIT_TOOLS: &[&str] = &[
+    "subagent",
+    "subagent_wait",
+    "contact_supervisor",
+    "Task",
+    "Agent",
+    "wait_agent",
+    "wait",
+];
 
 impl SessionEventKind {
     pub fn as_str(self) -> &'static str {
@@ -2617,7 +2646,30 @@ impl SessionEventKind {
             SessionEventKind::AsstText => "asst_text",
             SessionEventKind::AsstThinking => "asst_thinking",
             SessionEventKind::AsstToolUse => "asst_tool_use",
+            SessionEventKind::AsstHumanWait => "asst_human_wait",
+            SessionEventKind::AsstAgentWait => "asst_agent_wait",
         }
+    }
+
+    /// Runtime kind for one assistant record's tool calls, or `None` without
+    /// any. An ordinary tool's work is counted nowhere else, so any one keeps
+    /// the record a tool wait; otherwise a human wait outranks an agent wait
+    /// because it is the one still credited under the idle rule.
+    pub fn for_tool_calls<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        let mut kind = None;
+        for name in names {
+            let name_kind = if HUMAN_WAIT_TOOLS.contains(&name) {
+                SessionEventKind::AsstHumanWait
+            } else if AGENT_WAIT_TOOLS.contains(&name) {
+                SessionEventKind::AsstAgentWait
+            } else {
+                return Some(SessionEventKind::AsstToolUse);
+            };
+            if kind != Some(SessionEventKind::AsstHumanWait) {
+                kind = Some(name_kind);
+            }
+        }
+        kind
     }
 }
 
@@ -4031,19 +4083,40 @@ pub(crate) fn extract_pi_session(
                                     == Some("thinking")
                             })
                         });
-                let has_tool =
-                    content
-                        .and_then(serde_json::Value::as_array)
-                        .is_some_and(|blocks| {
-                            blocks.iter().any(|block| {
-                                block.get("type").and_then(serde_json::Value::as_str)
-                                    == Some("toolCall")
-                            })
-                        });
+                // Pi never executes tool calls from an errored or aborted
+                // message, so they would otherwise wait forever for a result.
+                let tool_calls_run = !matches!(
+                    entry
+                        .message
+                        .get("stopReason")
+                        .and_then(serde_json::Value::as_str),
+                    Some("error" | "aborted")
+                );
+                let tool_kind = content
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|blocks| {
+                        SessionEventKind::for_tool_calls(
+                            blocks
+                                .iter()
+                                .filter(|block| {
+                                    block.get("type").and_then(serde_json::Value::as_str)
+                                        == Some("toolCall")
+                                })
+                                .map(|block| {
+                                    block
+                                        .get("name")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or_default()
+                                }),
+                        )
+                    });
+                // The unexecuted calls still mark model output at this time.
+                let has_text = has_text || (!tool_calls_run && tool_kind.is_some());
+                let tool_kind = tool_kind.filter(|_| tool_calls_run);
                 [
                     has_thinking.then_some(SessionEventKind::AsstThinking),
                     has_text.then_some(SessionEventKind::AsstText),
-                    has_tool.then_some(SessionEventKind::AsstToolUse),
+                    tool_kind,
                 ]
                 .into_iter()
                 .flatten()
@@ -4511,7 +4584,7 @@ fn extract_claude_messages_from_jsonl_records(
         // presence after non-empty text filtering.
         let mut content_is_string: bool = false;
         let mut has_nonempty_text_block: bool = false;
-        let mut has_tool_use_block: bool = false;
+        let mut tool_use_names: Vec<&str> = Vec::new();
         let mut has_tool_result_block: bool = false;
         let mut has_thinking_block: bool = false;
 
@@ -4535,7 +4608,8 @@ fn extract_claude_messages_from_jsonl_records(
                             }
                         }
                         "tool_use" => {
-                            has_tool_use_block = true;
+                            tool_use_names
+                                .push(block.get("name").and_then(|v| v.as_str()).unwrap_or(""));
                             let tool_id = block
                                 .get("id")
                                 .and_then(|v| v.as_str())
@@ -4725,9 +4799,9 @@ fn extract_claude_messages_from_jsonl_records(
                 if content_is_string || has_nonempty_text_block {
                     event_kinds.push(SessionEventKind::AsstText);
                 }
-                if has_tool_use_block {
-                    event_kinds.push(SessionEventKind::AsstToolUse);
-                }
+                event_kinds.extend(SessionEventKind::for_tool_calls(
+                    tool_use_names.iter().copied(),
+                ));
             }
             for (event_ordinal, kind) in event_kinds.into_iter().enumerate() {
                 events.push(ExtractedEvent {
@@ -5084,7 +5158,8 @@ fn extract_codex_messages_from_jsonl_records(records: &[JsonlRecord]) -> Extract
                                 source_ordinal: line_idx,
                                 event_ordinal: 0,
                                 timestamp: timestamp.clone(),
-                                kind: SessionEventKind::AsstToolUse,
+                                kind: SessionEventKind::for_tool_calls([name.as_str()])
+                                    .unwrap_or(SessionEventKind::AsstToolUse),
                                 uuid: (!call_id.is_empty()).then(|| format!("call:{call_id}")),
                                 parent_uuid: None,
                             });
@@ -5166,7 +5241,8 @@ fn extract_codex_messages_from_jsonl_records(records: &[JsonlRecord]) -> Extract
                                 source_ordinal: line_idx,
                                 event_ordinal: 0,
                                 timestamp: timestamp.clone(),
-                                kind: SessionEventKind::AsstToolUse,
+                                kind: SessionEventKind::for_tool_calls([name.as_str()])
+                                    .unwrap_or(SessionEventKind::AsstToolUse),
                                 uuid: (!call_id.is_empty()).then(|| format!("call:{call_id}")),
                                 parent_uuid: None,
                             });
@@ -6729,6 +6805,82 @@ mod tests {
             extracted.messages.len(),
             1,
             "thinking-only entries stay out of search while entering retained events"
+        );
+    }
+
+    // @lat: [[runtime-rollup-tests#Runtime Rollup Test Specs#Waits On People And Sub-Agents]]
+    #[test]
+    fn tool_call_waits_classify_by_name_and_unexecuted_pi_calls_are_output() {
+        use SessionEventKind::{AsstAgentWait, AsstHumanWait, AsstToolUse};
+        for (names, expected) in [
+            (&[][..], None),
+            (&["bash"][..], Some(AsstToolUse)),
+            (&["ask_user_question"][..], Some(AsstHumanWait)),
+            (&["AskUserQuestion"][..], Some(AsstHumanWait)),
+            (&["request_user_input"][..], Some(AsstHumanWait)),
+            (&["subagent"][..], Some(AsstAgentWait)),
+            (&["Task"][..], Some(AsstAgentWait)),
+            (&["wait_agent"][..], Some(AsstAgentWait)),
+            (&["subagent", "ask_user_question"][..], Some(AsstHumanWait)),
+            (&["ask_user_question", "subagent"][..], Some(AsstHumanWait)),
+            (&["subagent", "bash"][..], Some(AsstToolUse)),
+        ] {
+            assert_eq!(
+                SessionEventKind::for_tool_calls(names.iter().copied()),
+                expected,
+                "{names:?}"
+            );
+        }
+
+        let message = |id: &str, stop_reason: &str, name: &str| {
+            serde_json::json!({
+                "type": "message",
+                "id": id,
+                "parentId": null,
+                "timestamp": "2026-08-14T08:00:01Z",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": stop_reason,
+                    "content": [{"type": "toolCall", "id": id, "name": name, "arguments": {}}]
+                }
+            })
+        };
+        let transcript = [
+            serde_json::json!({
+                "type": "session",
+                "version": 3,
+                "id": "pi-wait-events",
+                "timestamp": "2026-08-14T08:00:00Z",
+                "cwd": "/work/quill"
+            }),
+            message("asked", "toolUse", "ask_user_question"),
+            message("delegated", "toolUse", "subagent"),
+            message("aborted", "aborted", "bash"),
+            message("errored", "error", "bash"),
+        ]
+        .into_iter()
+        .map(|entry| entry.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let extracted = extract_messages_from_jsonl_contents(
+            IntegrationProvider::Pi,
+            Path::new("session.jsonl"),
+            &transcript,
+        );
+
+        assert_eq!(
+            extracted
+                .events
+                .iter()
+                .map(|event| (event.source_ordinal, event.kind))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, AsstHumanWait),
+                (2, AsstAgentWait),
+                (3, SessionEventKind::AsstText),
+                (4, SessionEventKind::AsstText),
+            ]
         );
     }
 
