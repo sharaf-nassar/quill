@@ -13,8 +13,6 @@ EXPECTED=(
 	models.png
 	analytics-context.png
 	sessions.png
-	learning.png
-	memory.png
 	settings.png
 	brevity.png
 )

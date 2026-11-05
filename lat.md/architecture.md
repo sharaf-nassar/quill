@@ -8,7 +8,6 @@ The application pairs a Rust backend with a React frontend communicating over Ta
 
 - **Frontend**: React 19, TypeScript, an internal SVG viz kit (no charting dependency), pure CSS dark theme
 - **Backend**: Rust (edition 2024), Tauri 2, Axum HTTP server, SQLite (rusqlite), Tantivy full-text search
-- **AI**: Claude Code subprocess inference for pattern extraction and memory optimization
 - **Build**: Vite (ES2020), Cargo, GitHub Actions CI/CD across Linux/macOS/Windows
 
 ## Multi-Window Design
@@ -17,9 +16,9 @@ Normal operation uses three Tauri windows routed by a URL query parameter in [[s
 
 The main widget, consolidated Manage workspace, and release-notes viewer are transparent, paint custom visual chrome, and resize freely. A schema upgrade adds one short-lived `migration` window, then closes it before revealing `main`.
 
-The main window hosts the widget shell described in [[frontend#Main Window Layout]]. The [[features#Session Search]], [[features#Usage Explorer]], [[features#Learning System]], and [[features#Settings Window]] surfaces are no longer separate windows — they run as sections inside the Manage workspace, which gates each one inline when no provider is enabled.
+The main window hosts the widget shell described in [[frontend#Main Window Layout]]. The [[features#Session Search]], [[features#Usage Explorer]], and [[features#Settings Window]] surfaces are no longer separate windows — they run as sections inside the Manage workspace, which gates each one inline when no provider is enabled.
 
-The Sessions, Explore, Learning, and Settings management surfaces are consolidated into a single rail-navigated `?view=manage` workspace ([[src/windows/ManageWindowView.tsx]]), opened from the widget titlebar's settings key or the app-scoped ⌘M / Ctrl+M accelerator. Each tool now renders as a section without standalone window chrome, with inline no-provider states, and Learning includes its run history. The standalone tool windows, their `?view=` routes, and capabilities entries were retired, leaving only `main`, `manage`, and `release-notes`. The previous inline `ProviderMenu` popover was removed earlier in favor of the dedicated settings surface.
+The Sessions, Explore, and Settings management surfaces are consolidated into a single rail-navigated `?view=manage` workspace ([[src/windows/ManageWindowView.tsx]]), opened from the widget titlebar's settings key or the app-scoped ⌘M / Ctrl+M accelerator. Each tool now renders as a section without standalone window chrome, with inline no-provider states. The standalone tool windows, their `?view=` routes, and capabilities entries were retired, leaving only `main`, `manage`, and `release-notes`. The previous inline `ProviderMenu` popover was removed earlier in favor of the dedicated settings surface.
 
 ### Window Configuration
 
@@ -63,7 +62,7 @@ Neither Manage nor release-notes had any affordance at all before this, because 
 
 ## Module Map
 
-The `tauri::generate_handler!` list in [[src-tauri/src/lib.rs]] contains 99 registered Tauri commands.
+The `tauri::generate_handler!` list in [[src-tauri/src/lib.rs]] contains 70 registered Tauri commands.
 
 It starts background tasks on launch. The Web UI controller is managed during setup, but its storage read and listener startup run asynchronously so window creation never waits on a bind.
 
@@ -82,19 +81,14 @@ Rust modules under `src-tauri/src/` organized by domain responsibility.
 | Storage | [[src-tauri/src/storage.rs]] | SQLite schema, migrations, queries, aggregation |
 | Sessions | [[src-tauri/src/sessions.rs]] | Tantivy full-text indexing of session transcripts |
 | Pi session format | [[src-tauri/src/pi_session.rs]] | Narrow v2/v3 message parsing and bounded header probes for search and temporary live fallback |
-| Learning | [[src-tauri/src/learning.rs]] | Two-stream LLM analysis for behavioral pattern discovery |
-| Memory optimizer | [[src-tauri/src/memory_optimizer.rs]] | LLM-driven memory file optimization |
 | Integrations | [[src-tauri/src/integrations/mod.rs]] | Provider detection plus persisted enable and disable lifecycle for Claude, Codex, and Pi |
 | Indicator | [[src-tauri/src/indicator.rs]] | Primary-provider resolution, compact title text, and warnings for the tray summary |
 | Tray keep-alive | [[src-tauri/src/tray_keepalive.rs]] | macOS-only workaround that rebuilds the tray on sleep/wake and screen-parameter changes |
 | Models | [[src-tauri/src/models.rs]] | All shared data structures and serde types |
-| CC inference client | [[src-tauri/src/cc_client.rs]] | Subprocess-based Claude Code invocation for all LLM inference (replaces the prior direct rig-core/Anthropic path) |
-| Git analysis | [[src-tauri/src/git_analysis.rs]] | Commit pattern extraction and hotspot analysis |
 | Fetcher | [[src-tauri/src/fetcher.rs]] | Direct provider usage buckets, banked limit resets, and reset claims |
 | Auth | [[src-tauri/src/auth.rs]] | Bearer token generation and storage |
 | Config | [[src-tauri/src/config.rs]] | Credential reading and HTTP client setup |
 | Claude setup | [[src-tauri/src/claude_setup.rs]] | Legacy/local Claude deployment helpers retained outside startup |
-| Prompt utils | [[src-tauri/src/prompt_utils.rs]] | LLM input sanitization and compression |
 
 ### Frontend Structure
 
@@ -152,7 +146,7 @@ Leaving the app for the user's default browser is its own channel, because the w
 
 A plain `<a target="_blank">` is silently dropped inside a Tauri v2 webview: nothing handles the resulting new-window request, so the click does nothing at all. Every external link therefore routes through [[src/lib/openExternal.ts#handleExternalClick]], which keeps the `href` for hover, focus, and copy-link, calls `preventDefault()`, and hands the URL to `tauri-plugin-opener`. Failures are logged rather than retried, since a refusal means the capability scope did its job.
 
-`src-tauri/capabilities/default.json` grants `opener:allow-open-url` for the command and `opener:allow-default-urls` for its scope — `mailto:`, `tel:`, `http://`, `https://`. The broader `opener:default` set is deliberately not used: it also grants `reveal-item-in-dir`, which no Quill surface needs. Two surfaces consume this today: the Web tab's listener readout — both the bound address and every reachable URL, skipping wildcard binds that are not destinations — and the learning run-history error messages, whose URLs come from agent output and so must stay inside that scheme allowlist.
+`src-tauri/capabilities/default.json` grants `opener:allow-open-url` for the command and `opener:allow-default-urls` for its scope — `mailto:`, `tel:`, `http://`, `https://`. The broader `opener:default` set is deliberately not used: it also grants `reveal-item-in-dir`, which no Quill surface needs. Its one consumer today is the Web tab's listener readout, which links both the bound address and every reachable URL while skipping wildcard binds that are not destinations.
 
 Clipboard writes have the same shape and the same reason. `navigator.clipboard.writeText` fails silently under WebKitGTK on focus and permission edge cases, so the Web tab's copy-on-click pairing code goes through `tauri-plugin-clipboard-manager`, granted as `clipboard-manager:allow-write-text` alone — reads, images, HTML, and clear stay denied. [[src/mocks/ipcFixtures.ts#handleInvoke]] answers `plugin:clipboard-manager|write_text` with the browser's own clipboard, which is reliable outside the desktop webview.
 
@@ -162,7 +156,7 @@ Under the browser mock, [[src/mocks/ipcFixtures.ts#handleInvoke]] answers `plugi
 
 Backend pushes real-time updates to the frontend via `emit()`.
 
-Current events include `tokens-updated`, `learning-updated`, `learning-log`, `integrations-updated`, `indicator-updated`, `memory-optimizer-updated`, and `memory-files-updated`.
+Current events include `tokens-updated`, `integrations-updated`, and `indicator-updated`.
 
 ## Background Tasks
 
@@ -170,12 +164,10 @@ Several background tasks start on app launch in [[src-tauri/src/lib.rs]].
 
 All tasks that touch the database or network MUST be spawned async — never block the main thread inside `.setup()`, as this prevents GTK from starting and stalls webview loading.
 
-- **Hourly cleanup**: Aggregates snapshots into hourly tables, prunes old data, compresses observations
-- **Learning periodic timer**: Runs behavioral analysis every N minutes if configured
+- **Hourly cleanup**: Aggregates snapshots into hourly tables, prunes old data
 - **Integration refresh + tray summary**: One merged task runs `startup_refresh` (detect providers, save, emit `integrations-updated`) then populates tray summary items. Merged to avoid redundant `detect_all` subprocess calls.
 - **Live usage refresh**: Background loop that updates the main widget and tray summary rows. The enable flag (`live_usage.enabled`) and refresh interval (`live_usage.interval_seconds`, 60–600, default 180) are read from the settings table on every iteration so the [[features#Settings Window]] can adjust both at runtime.
 - **Transcript watcher and recovery pass**: [[src-tauri/src/transcript_watcher.rs#start]] owns every periodic transcript walk. Its 120-second tick folds live evidence and arms one recovery pass on the retained-scan worker, which enumerates the roots once and, from that inventory, admits each source changed since the previous pass to the live coordinator, reconciles and prunes every root, and syncs Session Search. One coordinator tracks independent model and transcript completion, retry, and events. Startup whole-root transcript reconciliation is the same pass after the cold live fold, while [[src-tauri/src/lib.rs#spawn_startup_model_source_reconciliation]] separately re-admits retained Claude/Codex model inventory. Unchanged sources are cheap stat-only no-ops.
-- **Rule filesystem watcher**: Optional. The `rule_watcher.enabled` setting (default true) is checked at startup; disabling skips the `notify` watcher entirely. Live re-toggling takes effect after the next app launch since the watcher holds an OS handle.
 - **Tray "Check for Update"**: Manual trigger via system tray menu. Uses `tauri-plugin-dialog` to show a native OS confirmation dialog when an update is found (Install / Not Now), or an info dialog when already up to date. The frontend still performs its own 4-hour availability check via `@tauri-apps/plugin-updater`, but the titlebar install action now delegates to [[src-tauri/src/lib.rs#install_app_update]] so Rust owns the install-and-restart boundary.
 
 ## Single Instance
@@ -184,7 +176,7 @@ Re-launching Quill while it's already running focuses the existing main window i
 
 The plugin is registered before every other Tauri plugin so its DBus dispatch handler is in place when the secondary process starts. On a duplicate launch, the secondary process exits and the primary's callback runs [[src-tauri/src/lib.rs#show_main_window]] (`show()` + restore last position + `set_focus()`).
 
-Primary-only startup work that mutates local state runs inside Tauri `.setup()` after plugin setup has completed. This keeps duplicate processes from reaching [[src-tauri/src/lib.rs#initialize_storage_or_report_fatal]] or [[src-tauri/src/lib.rs#cleanup_interrupted_learning_runs]], so an active learning run in the primary cannot be marked `interrupted` by a re-launch.
+Primary-only startup work that mutates local state runs inside Tauri `.setup()` after plugin setup has completed. This keeps duplicate processes from reaching [[src-tauri/src/lib.rs#initialize_storage_or_report_fatal]] while the primary is still running.
 
 Without this guard, GTK's `Application` forwards an `activate` signal to the primary, which surfaces as a second `RuntimeRunEvent::Ready` and makes Tauri re-run its internal `setup()`. The second `setup()` rebuilds windows from `tauri.conf.json` and panics with `a webview with label \`main\` already exists`. The primary dies, and the secondary is left orphaned with no webview, no tray icon, and no `tauri::async_runtime::spawn` tasks running.
 
@@ -220,7 +212,7 @@ Claude preflights `settings.json` and `.claude.json` structure before opening it
 
 One process-local guard serializes workflows that can rewrite shared provider integration state.
 
-[[src-tauri/src/integrations/mod.rs#integration_mutation_guard]] spans provider enable and disable, startup repair and rescan, feature synchronization, and Memory Optimizer writes to provider instruction files. After acquiring the lock it attempts and aggregates interrupted-install recovery for Claude, Codex, and Pi before allowing the requested mutation. A backup that cannot be restored fails closed — the guarded mutation is refused with an error naming the directory until it is repaired by hand. Holding it across staleness checks, filesystem changes, and status persistence prevents one workflow from recovering or overwriting another workflow's in-progress changes, including when a first enable was interrupted before provider status could be saved.
+[[src-tauri/src/integrations/mod.rs#integration_mutation_guard]] spans provider enable and disable, startup repair and rescan, and feature synchronization. After acquiring the lock it attempts and aggregates interrupted-install recovery for Claude, Codex, and Pi before allowing the requested mutation. A backup that cannot be restored fails closed — the guarded mutation is refused with an error naming the directory until it is repaired by hand. Holding it across staleness checks, filesystem changes, and status persistence prevents one workflow from recovering or overwriting another workflow's in-progress changes, including when a first enable was interrupted before provider status could be saved.
 
 ### Startup Repair
 

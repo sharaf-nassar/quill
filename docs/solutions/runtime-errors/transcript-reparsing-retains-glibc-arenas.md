@@ -256,6 +256,9 @@ regression requires a sibling `join!` future to release the blocked digest
 worker. Fresh Pi-header admission validation also runs in the blocking pool;
 it is not replaced with a cached source-key comparison.
 
+The Learning feature that owned the digest path was later removed from Quill, so
+the Learning notes in this file are kept as history only.
+
 Several earlier review recommendations were rejected after tracing ownership:
 
 - Legacy checkpoints lacked proof of a successful replacement: the old sweep

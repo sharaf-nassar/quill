@@ -6,7 +6,7 @@
 	<meta name="color-scheme" content="dark">
 
 	<title>Quill - analytics and tools for AI coding agents</title>
-	<meta name="description" content="Quill is a local desktop companion for Claude Code, Codex, and Pi: usage and model analytics, session search, learning, memory, and context tools. Open source.">
+	<meta name="description" content="Quill is a local desktop companion for Claude Code, Codex, and Pi: usage and model analytics, session search, and context tools. Open source.">
 
 	<link rel="canonical" href="https://sharaf-nassar.github.io/quill/">
 	<link rel="icon" type="image/png" href="assets/logo.png">
@@ -18,14 +18,14 @@
 	<meta property="og:type" content="website">
 	<meta property="og:url" content="https://sharaf-nassar.github.io/quill/">
 	<meta property="og:title" content="Quill - analytics and tools for AI coding agents">
-	<meta property="og:description" content="Usage and model analytics, session search, learning, memory, and context tools for Claude Code, Codex, and Pi.">
+	<meta property="og:description" content="Usage and model analytics, session search, and context tools for Claude Code, Codex, and Pi.">
 	<meta property="og:image" content="https://sharaf-nassar.github.io/quill/assets/screenshots/hero.png?v=10">
 	<meta property="og:image:width" content="960">
 	<meta property="og:image:height" content="1600">
 
 	<meta name="twitter:card" content="summary_large_image">
 	<meta name="twitter:title" content="Quill - analytics and tools for AI coding agents">
-	<meta name="twitter:description" content="Usage and model analytics plus context, search, learning, and memory tools for Claude Code, Codex, and Pi.">
+	<meta name="twitter:description" content="Usage and model analytics plus context and search tools for Claude Code, Codex, and Pi.">
 	<meta name="twitter:image" content="https://sharaf-nassar.github.io/quill/assets/screenshots/hero.png?v=10">
 
 	<script type="application/ld+json">
@@ -35,7 +35,7 @@
 		"name": "Quill",
 		"applicationCategory": "DeveloperApplication",
 		"operatingSystem": "macOS, Linux, Windows",
-		"description": "A local desktop companion for Claude Code, Codex, and Pi with usage and model analytics, session search, learning, memory, and context tools.",
+		"description": "A local desktop companion for Claude Code, Codex, and Pi with usage and model analytics, session search, and context tools.",
 		"offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
 		"license": "https://github.com/sharaf-nassar/quill/blob/main/LICENSE",
 		"url": "https://sharaf-nassar.github.io/quill/",
@@ -63,7 +63,6 @@
 			<a href="#models">Models</a>
 			<a href="#context">Context</a>
 			<a href="#search">Search</a>
-			<a href="#learning">Learning</a>
 			<a href="#install">Install</a>
 		</nav>
 
@@ -85,7 +84,7 @@
 				<p class="hero-deck">You get the insight. Your agents get the tools.</p>
 				<p class="hero-lede">
 					A local companion for Claude Code, Codex, and Pi. It tracks usage,
-					models, sessions, and rule evidence, then gives your agents tools they can call.
+					models, and sessions, then gives your agents tools they can call.
 				</p>
 				<div class="hero-actions" aria-label="Primary actions">
 					<a class="button button-primary" href="https://github.com/sharaf-nassar/quill/releases/latest">
@@ -186,8 +185,8 @@
 
 		<div class="section-intro section-intro-band">
 			<p class="prelude">Across Claude Code, Codex &amp; Pi</p>
-			<h2 id="bento-heading">Recall, limits, and learning in one local workspace.</h2>
-			<p>Pi contributes session and model analytics plus local tools, but has no LIMITS row. Learning rules are scoped to Claude Code and Codex.</p>
+			<h2 id="bento-heading">Recall and limits in one local workspace.</h2>
+			<p>Pi contributes session and model analytics plus local tools, but has no LIMITS row.</p>
 		</div>
 
 		<section id="search" class="spotlight spotlight-reverse motion-rise" style="--shot-w: 640px" aria-labelledby="search-heading">
@@ -216,36 +215,10 @@
 			</figure>
 		</section>
 
-		<section id="learning" class="spotlight spotlight-reverse motion-rise" style="--shot-w: 640px" aria-labelledby="learning-heading">
-			<div class="spotlight-copy">
-				<p class="card-label">Behavioral learning</p>
-				<h2 id="learning-heading">Turn repeated behavior into reviewable rules.</h2>
-				<p>Quill combines tool observations, git history, and recent sessions into evidence-backed candidates. Nothing reaches an agent file until you explicitly promote it, and operator feedback outweighs model opinion.</p>
-			</div>
-			<figure class="spotlight-media">
-				<div class="shot">
-					<img src="assets/screenshots/learning.png?v=6" alt="The Learning section of Quill's Tools workspace with five active rules, three discovered candidates, provider scopes, evidence scores, and promotion controls." width="1920" height="1360" loading="lazy">
-				</div>
-			</figure>
-		</section>
-
 		<div class="section-intro section-intro-band">
 			<p class="prelude">More agent tools</p>
 			<h2 id="tools-heading">Help your coding agents operate better.</h2>
 		</div>
-
-		<section id="memory" class="spotlight motion-rise" style="--shot-w: 640px" aria-labelledby="memory-heading">
-			<div class="spotlight-copy">
-				<p class="card-label">Memory tools</p>
-				<h2 id="memory-heading">Keep your agent's memory clean and current.</h2>
-				<p>Quill reviews your <code>CLAUDE.md</code> / <code>AGENTS.md</code> and memory files and proposes merges, updates, and deletions — with a diff, one-click undo, and an optional pass that compresses prose while preserving every code block, path, and number.</p>
-			</div>
-			<figure class="spotlight-media spotlight-media-wide">
-				<div class="shot">
-					<img src="assets/screenshots/memory.png?v=6" alt="The Memories tab in Quill's Tools workspace, listing provider-aware memory files across four fictional projects with an Optimize All control." width="1920" height="1360" loading="lazy">
-				</div>
-			</figure>
-		</section>
 
 		<section id="brevity" class="spotlight spotlight-reverse motion-rise" style="--shot-w: 640px" aria-labelledby="brevity-heading">
 			<div class="spotlight-copy">
@@ -281,7 +254,6 @@
 				</h2>
 				<p>
 					Quill keeps session content, indexes, and context stores on your machine.
-					Learning and memory analysis use your local Claude CLI inside an OS sandbox.
 					No Quill account. Scrubbed crash reports are optional. MIT-licensed.
 				</p>
 				<div class="hero-actions">

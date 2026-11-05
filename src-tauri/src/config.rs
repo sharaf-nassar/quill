@@ -590,7 +590,7 @@ struct ClaudeAuthStatus {
 
 /// Ask the Claude CLI whether the user is logged in by spawning
 /// `claude auth status --json` UNCONFINED — a plain `tokio::process::Command`
-/// with the inherited environment, NO Landlock/bwrap/sandbox-exec, NO prompt,
+/// with the inherited environment, NO sandbox, NO prompt,
 /// NO `-p`, and NO inference. The call only READS login state; it never writes
 /// to the credential store and never refreshes a token.
 ///

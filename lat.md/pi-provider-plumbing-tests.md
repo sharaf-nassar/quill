@@ -29,7 +29,3 @@ Pi is accepted by hook ingestion with the existing observed-event vocabulary.
 ## Persisted Session Directory
 
 The Pi session resolver prefers saved integration state over later environment changes.
-
-## Deferred Learning
-
-Pi is excluded from learning scope until its dedicated analysis support lands.

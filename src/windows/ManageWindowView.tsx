@@ -22,7 +22,6 @@ import "../styles/manage.css";
 // Lazy-load sections so only the active chunk is fetched.
 const SessionsSection = lazy(() => import("./SessionsWindowView"));
 const ExploreSection = lazy(() => import("./ExploreWindowView"));
-const LearningSection = lazy(() => import("./LearningWindow"));
 const SettingsSection = lazy(() => import("./SettingsWindowView"));
 
 // ── Section icons (14px line glyphs, shared visual language with the widget
@@ -52,11 +51,6 @@ const ExploreIcon = () => (
     <path d="M1.5 11.5L5 6.5l2.5 3L12.5 3" />
     <line x1="1.5" y1="1.5" x2="1.5" y2="12.5" />
     <line x1="1.5" y1="12.5" x2="12.5" y2="12.5" />
-  </svg>
-);
-const LearningIcon = () => (
-  <svg {...SVG}>
-    <path d="M7 1.5L8.4 5.6 12.5 7 8.4 8.4 7 12.5 5.6 8.4 1.5 7 5.6 5.6Z" />
   </svg>
 );
 const SettingsIcon = () => (
@@ -89,7 +83,6 @@ const CloseIcon = () => (
 export type ManageSection =
   | "sessions"
   | "explore"
-  | "learning"
   | "settings";
 
 interface SectionDef {
@@ -98,7 +91,6 @@ interface SectionDef {
   Icon: () => React.ReactElement;
 }
 
-// Memory + Runs stay under Learning.
 const SECTIONS: SectionDef[] = [
   {
     id: "sessions",
@@ -109,11 +101,6 @@ const SECTIONS: SectionDef[] = [
     id: "explore",
     label: "Explore",
     Icon: ExploreIcon,
-  },
-  {
-    id: "learning",
-    label: "Learning",
-    Icon: LearningIcon,
   },
   {
     id: "settings",
@@ -384,8 +371,6 @@ function ManageWindowView() {
               <SessionsSection />
             ) : active === "explore" ? (
               <ExploreSection />
-            ) : active === "learning" ? (
-              <LearningSection />
             ) : (
               <SettingsSection
                 tab={settingsTab}

@@ -6,10 +6,6 @@ import {
   RUNTIME_SETTINGS_DEFAULTS,
   type UseRuntimeSettingsResult,
 } from "../../hooks/useRuntimeSettings";
-import {
-  LEARNING_SETTINGS_DEFAULTS,
-  type UseLearningSettingsResult,
-} from "../../hooks/useLearningSettings";
 import { useToast } from "../../hooks/useToast";
 import { useAppImageIntegration } from "../../hooks/useAppImageIntegration";
 import SettingRow from "./SettingRow";
@@ -17,10 +13,9 @@ import Toggle from "./Toggle";
 
 interface GeneralTabProps {
   runtime: UseRuntimeSettingsResult;
-  learning: UseLearningSettingsResult;
 }
 
-function GeneralTab({ runtime, learning }: GeneralTabProps) {
+function GeneralTab({ runtime }: GeneralTabProps) {
   const { toast } = useToast();
   const appImage = useAppImageIntegration();
   const [version, setVersion] = useState("");
@@ -54,7 +49,6 @@ function GeneralTab({ runtime, learning }: GeneralTabProps) {
   const handleResetAll = async () => {
     try {
       await runtime.save(RUNTIME_SETTINGS_DEFAULTS);
-      await learning.save(LEARNING_SETTINGS_DEFAULTS);
       toast("info", "Settings reset to defaults");
     } catch (err) {
       toast("error", `Reset failed: ${String(err)}`);
@@ -127,7 +121,7 @@ function GeneralTab({ runtime, learning }: GeneralTabProps) {
       />
       <SettingRow
         label="Reset to defaults"
-        description="Restore Quill's runtime and learning preferences to their initial values. Provider integrations, brevity blocks, learned rules, and analytics history are NOT touched."
+        description="Restore Quill's runtime preferences to their initial values. Provider integrations, brevity blocks, and analytics history are NOT touched."
         control={
           <button
             type="button"

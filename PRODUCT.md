@@ -12,7 +12,7 @@ leaving the desktop or shipping anything to a cloud.
 
 They are mid-flow in an agent-driven coding session. The default surface is a
 compact, always-on-top widget glanceable in a screen corner; deeper windows
-(analytics, full-text session search, learning, settings) open on demand. Their
+(analytics, full-text session search, settings) open on demand. Their
 job is to know exactly where tokens, sessions, and rate limits are going, search
 across every past agent run, and hand their agents tools they use themselves —
 all locally, on the user's own plan.
@@ -20,10 +20,9 @@ all locally, on the user's own plan.
 ## Product Purpose
 
 Quill is a local, cross-platform desktop console (Tauri + React 19) for AI coding
-agents. It accounts for every token, session, and rule the agents touch: live
+agents. It accounts for every token and session the agents touch: live
 rate-limit pressure, historical analytics with breakdowns by host/project/session,
-full-text search across all past sessions, behavioral-rule extraction, a memory
-optimizer for agent instruction files, and tools the agents call directly
+full-text search across all past sessions, and tools the agents call directly
 (through MCP for Claude Code and Codex, and a managed extension for Pi).
 Context preservation keeps large transient data out of LLM transcripts.
 

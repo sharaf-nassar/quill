@@ -6,7 +6,7 @@ Source for the [Quill](https://github.com/sharaf-nassar/quill) marketing site. S
 
 ```text
 marketing-site/
-├── index.html              Single page; eleven anchored product sections
+├── index.html              Single page; nine anchored product sections
 ├── styles.css              Signal Theater theme; no framework; self-hosted woff2 fonts
 ├── motion.js               Progressive native scroll-reveal (motion-rise) only
 ├── README.md               This file
@@ -20,8 +20,6 @@ marketing-site/
         ├── models.png           Widget → Models for #models
         ├── analytics-context.png Widget → Context for #context
         ├── sessions.png         Tools → Sessions, with a query and detail open
-        ├── learning.png         Tools → Learning → Rules
-        ├── memory.png           Tools → Learning → Memories
         ├── settings.png         Tools → Settings → Integrations
         └── brevity.png          Tools → Settings → Context, showing Brevity
 ```
@@ -42,13 +40,11 @@ The page exposes stable URL fragments as a public deep-link surface. See [contra
 - `#context` — context offloading / working memory (the agent calls Quill tools)
 - `#search` — session search
 - `#live` — live limits
-- `#learning` — learning system
-- `#memory` — memory tools (added 2026-06-19)
 - `#brevity` — brevity / prose compression (added 2026-06-19)
 - `#integrations` — Claude Code, Codex, Pi, and pooled usage sources
 - `#install` — providers, platforms, privacy, repo links
 
-The original seven (`#hero`, `#live`, `#analytics`, `#context`, `#search`, `#learning`, `#install`) are a stable contract — renaming or removing any of them is a breaking change. `#memory`, `#brevity`, `#models`, and `#integrations` are additive.
+The original anchors (`#hero`, `#live`, `#analytics`, `#context`, `#search`, `#install`) are a stable contract — renaming or removing any of them is a breaking change. `#brevity`, `#models`, and `#integrations` are additive. `#learning` and `#memory` were removed along with the Learning feature.
 
 ## Visual direction
 
@@ -112,7 +108,7 @@ The command starts Vite and headless Chromium inside the container, then uses
 Chrome DevTools Protocol to drive the actual app components. Tauri IPC calls go
 through the existing dev-only fixtures in `src/mocks/ipcFixtures.ts`; the normal
 production UI code remains unchanged. The wrapper replaces canonical PNGs only
-after all nine captures and dimensions validate.
+after all seven captures and dimensions validate.
 
 See [`specs/001-marketing-site/quickstart.md`](../specs/001-marketing-site/quickstart.md).
 

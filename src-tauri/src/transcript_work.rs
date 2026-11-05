@@ -54,11 +54,6 @@ pub(crate) fn decode<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'stati
 thread_local! { static IN_SOURCE: Cell<bool> = const { Cell::new(false) }; }
 static ADMISSION: (Mutex<(u64, u64)>, Condvar) = (Mutex::new((0, 0)), Condvar::new());
 
-#[cfg(test)]
-pub(crate) fn source_admission_held_for_test() -> bool {
-    IN_SOURCE.get()
-}
-
 struct SourceScope;
 impl Drop for SourceScope {
     fn drop(&mut self) {

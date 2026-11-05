@@ -5423,8 +5423,7 @@ fn claude_parent_session_path(projects_dir: &Path, session_id: &str) -> Option<P
     matches.next().is_none().then_some(path)
 }
 
-// `pub(crate)` so the learning pipeline's Stream C can resolve parent
-// transcripts while Session Search can resolve provider-native child chains.
+// `pub(crate)` so Session Search can resolve provider-native child chains.
 pub(crate) fn find_session_path(
     provider: IntegrationProvider,
     session_id: &str,
@@ -6471,7 +6470,6 @@ mod tests {
         drop(text);
         unsafe {
             std::env::set_var("QUILL_DEMO_MODE", "1");
-            std::env::set_var("QUILL_RULES_DIR", root.path().join("rules"));
             std::env::set_var("QUILL_DATA_DIR", root.path());
             std::env::set_var("QUILL_PI_SESSIONS_DIR", root.path().join("pi"));
         }
@@ -6558,7 +6556,6 @@ mod tests {
         }
         unsafe {
             std::env::remove_var("QUILL_DEMO_MODE");
-            std::env::remove_var("QUILL_RULES_DIR");
             std::env::remove_var("QUILL_DATA_DIR");
             std::env::remove_var("QUILL_PI_SESSIONS_DIR");
         }

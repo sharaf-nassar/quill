@@ -2,8 +2,8 @@
 //!
 //! See `specs/001-marketing-site/contracts/env-vars.md` for the full contract.
 //!
-//! In short: when `QUILL_DEMO_MODE=1`, Quill consults `QUILL_DATA_DIR` and
-//! `QUILL_RULES_DIR` to relocate its data and learned-rules directories. With
+//! In short: when `QUILL_DEMO_MODE=1`, Quill consults `QUILL_DATA_DIR` to
+//! relocate its data directory. With
 //! the gate variable unset (or set to anything other than the literal `"1"`),
 //! these overrides are ignored and behavior is byte-identical to today —
 //! a stray env var in a maintainer's shell MUST NOT redirect a real install.
@@ -21,7 +21,6 @@ use std::sync::{Once, OnceLock};
 
 const DEMO_MODE_ENV: &str = "QUILL_DEMO_MODE";
 const DATA_DIR_ENV: &str = "QUILL_DATA_DIR";
-const RULES_DIR_ENV: &str = "QUILL_RULES_DIR";
 
 /// The identifier shipped in `src-tauri/tauri.conf.json`. Every installed
 /// build resolves to this, and it stays the answer for any process that never
@@ -54,7 +53,7 @@ pub fn app_identifier() -> &'static str {
 /// state, or `None` for the installed app.
 ///
 /// This is the single environment discriminator for Quill's own *data* —
-/// `~/.config/quill/`, the context store, learned rules, deployment staging.
+/// `~/.config/quill/`, the context store, deployment staging.
 /// The machine-global handshake (listener ports, the shared provider
 /// contract, and the auth secret it publishes) deliberately does not key off
 /// it: only one Quill may own the local listener at a time.
@@ -162,12 +161,11 @@ fn demo_mode_active() -> bool {
 }
 
 /// Print the one-time demo-mode banner. Subsequent calls are no-ops.
-fn emit_banner_once(data_dir: &std::path::Path, rules_dir: &std::path::Path) {
+fn emit_banner_once(data_dir: &std::path::Path) {
     BANNER.call_once(|| {
         eprintln!(
-            "[quill-demo] QUILL_DEMO_MODE=1 active — data_dir={} rules_dir={}",
-            data_dir.display(),
-            rules_dir.display()
+            "[quill-demo] QUILL_DEMO_MODE=1 active, data_dir={}",
+            data_dir.display()
         );
     });
 }
@@ -197,20 +195,6 @@ fn canonicalize_or_exit(env_name: &str, raw: &str) -> PathBuf {
     }
 }
 
-/// Production default for the learned-rules directory.
-///
-/// Matches the historical Claude-scope path: `~/.claude/rules/learned/`. In
-/// production this is what every learned-rules call-site has always written
-/// to, so callers who want to preserve byte-identical behavior should pass
-/// this (or compute it the same way).
-fn default_rules_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(".claude")
-        .join("rules")
-        .join("learned")
-}
-
 /// Resolve the data directory using the supplied production default.
 ///
 /// This is the testable workhorse. The public [`resolve_data_dir`] wrapper
@@ -232,11 +216,7 @@ pub fn resolve_data_dir_with_default(default: PathBuf) -> PathBuf {
         }
     };
 
-    // Pre-resolve the rules dir so the banner shows the full picture, but do
-    // NOT propagate any rules-side canonicalize failure here — the rules
-    // resolver will exit on its own if its override is broken.
-    let rules_for_banner = peek_rules_dir_for_banner();
-    emit_banner_once(&resolved, &rules_for_banner);
+    emit_banner_once(&resolved);
     resolved
 }
 
@@ -252,37 +232,6 @@ pub fn resolve_data_dir(app: &tauri::AppHandle) -> PathBuf {
         .app_data_dir()
         .expect("Tauri app_data_dir resolution failed");
     resolve_data_dir_with_default(default)
-}
-
-/// Resolve the learned-rules directory using the supplied production default.
-pub fn resolve_rules_dir_with_default(default: PathBuf) -> PathBuf {
-    if !demo_mode_active() {
-        return default;
-    }
-
-    let resolved = match std::env::var(RULES_DIR_ENV) {
-        Ok(raw) if !raw.is_empty() => canonicalize_or_exit(RULES_DIR_ENV, &raw),
-        _ => {
-            eprintln!(
-                "[quill-demo] QUILL_DEMO_MODE=1 but {RULES_DIR_ENV} unset; using production default"
-            );
-            log::warn!("QUILL_DEMO_MODE=1 but {RULES_DIR_ENV} unset; using production default");
-            default
-        }
-    };
-
-    // Symmetric with resolve_data_dir_with_default: peek the data-dir default
-    // for banner purposes only; data-side canonicalization is handled when
-    // that resolver is called.
-    let data_for_banner = peek_data_dir_for_banner();
-    emit_banner_once(&data_for_banner, &resolved);
-    resolved
-}
-
-/// Resolve the learned-rules directory. No `AppHandle` is needed — the
-/// production default is HOME-derived.
-pub fn resolve_rules_dir() -> PathBuf {
-    resolve_rules_dir_with_default(default_rules_dir())
 }
 
 /// Production default for the Claude session-projects directory.
@@ -390,31 +339,6 @@ pub fn resolve_pi_sessions_dir() -> Result<PathBuf, String> {
     crate::integrations::pi::resolve_session_dir().map(resolve_pi_sessions_dir_with_default)
 }
 
-/// Best-effort peek for banner output. Reads the override env var directly
-/// without canonicalizing or exiting — the actual resolver will exit if the
-/// override is broken when a real call-site needs it.
-fn peek_rules_dir_for_banner() -> PathBuf {
-    if demo_mode_active()
-        && let Ok(raw) = std::env::var(RULES_DIR_ENV)
-        && !raw.is_empty()
-    {
-        return PathBuf::from(raw);
-    }
-    default_rules_dir()
-}
-
-fn peek_data_dir_for_banner() -> PathBuf {
-    if demo_mode_active()
-        && let Ok(raw) = std::env::var(DATA_DIR_ENV)
-        && !raw.is_empty()
-    {
-        return PathBuf::from(raw);
-    }
-    // No AppHandle here, so fall back to the same computation Tauri's
-    // app_data_dir() performs internally.
-    default_app_data_dir().unwrap_or_else(|| PathBuf::from("/tmp").join(app_identifier()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,7 +390,6 @@ mod tests {
         unsafe {
             std::env::remove_var(DEMO_MODE_ENV);
             std::env::remove_var(DATA_DIR_ENV);
-            std::env::remove_var(RULES_DIR_ENV);
             std::env::remove_var("PI_CODING_AGENT_DIR");
             std::env::remove_var("PI_CODING_AGENT_SESSION_DIR");
             std::env::remove_var(PI_SESSIONS_DIR_ENV);
@@ -618,49 +541,6 @@ mod tests {
         // important contract is that DEFAULT is returned, not the override.
         let default = PathBuf::from("/tmp/quill-test-fallback-default-data-2");
         let result = resolve_data_dir_with_default(default.clone());
-        assert_eq!(result, default);
-        clear_env();
-    }
-
-    // ── resolve_rules_dir tests ───────────────────────────────────────────
-
-    #[test]
-    #[serial]
-    fn rules_dir_demo_mode_unset_returns_default_and_ignores_override() {
-        clear_env();
-        set_env(RULES_DIR_ENV, "/tmp/should-be-ignored-rules");
-        let default = PathBuf::from("/tmp/quill-test-prod-default-rules");
-        let result = resolve_rules_dir_with_default(default.clone());
-        assert_eq!(
-            result, default,
-            "override env var must be ignored when QUILL_DEMO_MODE is unset"
-        );
-        clear_env();
-    }
-
-    #[test]
-    #[serial]
-    fn rules_dir_demo_mode_with_override_returns_canonicalized_path() {
-        clear_env();
-        let parent = TempDir::new().expect("create tempdir");
-        let target = parent.path().join("rules");
-        set_env(DEMO_MODE_ENV, "1");
-        set_env(RULES_DIR_ENV, target.to_str().expect("utf8 path"));
-        let default = PathBuf::from("/tmp/quill-test-fallback-default-rules");
-        let result = resolve_rules_dir_with_default(default);
-        let expected = std::fs::canonicalize(&target).expect("canonicalize target");
-        assert_eq!(result, expected);
-        assert!(result.exists());
-        clear_env();
-    }
-
-    #[test]
-    #[serial]
-    fn rules_dir_demo_mode_without_override_returns_default_with_warning() {
-        clear_env();
-        set_env(DEMO_MODE_ENV, "1");
-        let default = PathBuf::from("/tmp/quill-test-fallback-default-rules-2");
-        let result = resolve_rules_dir_with_default(default.clone());
         assert_eq!(result, default);
         clear_env();
     }

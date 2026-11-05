@@ -9,7 +9,6 @@ Sandboxed usage (writes only inside an arbitrary dir, no backup, no running-Quil
     python3 scripts/populate_dummy_data.py \\
         --bin src-tauri/target/debug/quill \\
         --data-dir /tmp/quill-demo/data \\
-        --rules-dir /tmp/quill-demo/rules \\
         --projects-dir /tmp/quill-demo/projects \\
         --codex-sessions-dir /tmp/quill-demo/codex-sessions \\
         --home-dir /tmp/quill-demo/home \\
@@ -35,7 +34,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 DEFAULT_DATA_DIR = Path.home() / ".local" / "share" / "com.quilltoolkit.app"
-DEFAULT_RULES_DIR = Path.home() / ".claude" / "rules" / "learned"
 DEFAULT_PROJECTS_DIR = Path.home() / ".claude" / "projects"
 DEFAULT_CODEX_SESSIONS_DIR = Path.home() / ".codex" / "sessions"
 
@@ -45,8 +43,8 @@ DB_PATH: Path = DEFAULT_DATA_DIR / "usage.db"
 BAK_PATH: Path = DB_PATH.with_suffix(".db.bak")
 PROJECTS_DIR: Path = DEFAULT_PROJECTS_DIR
 CODEX_SESSIONS_DIR: Path | None = None
-# Isolated HOME for the per-project memory documents; None leaves them unwritten.
-MEMORY_HOME: Path | None = None
+# Isolated HOME for the fictional Pi home; None leaves it unwritten.
+HOME_DIR: Path | None = None
 QUIET: bool = False
 NO_BACKUP: bool = False
 USING_OVERRIDE: bool = False  # True when --data-dir was passed; skips running-Quill guard
@@ -68,13 +66,6 @@ PROJECTS = [
 ]
 BUCKET_LABELS = ["5 hours", "7 days", "Sonnet", "Opus", "Code", "OAuth"]
 
-TOOLS = [
-	"Edit", "Write", "Read", "Bash", "Grep", "Glob",
-	"WebSearch", "WebFetch", "Task", "TodoWrite",
-]
-
-HOOK_PHASES = ["PreToolUse", "PostToolUse", "Stop"]
-
 NOW = datetime.now(timezone.utc)
 
 
@@ -83,8 +74,7 @@ def ts(dt: datetime) -> str:
 	# `src/utils/time.ts::timeAgo` helper which UNCONDITIONALLY appends "Z"
 	# before parsing — a datetime with "+00:00" offset would produce
 	# "...+00:00Z" which parses to NaN ("last NaNd ago").
-	# Used by: learning_runs.created_at and any other field whose display
-	# path goes through that timeAgo helper.
+	# Used by any field whose display path goes through that timeAgo helper.
 	return dt.replace(tzinfo=None).isoformat()
 
 
@@ -162,13 +152,9 @@ def initialize_database(quill_bin: Path) -> None:
 def clear_tables(conn: sqlite3.Connection) -> None:
 	tables = [
 		"usage_snapshots", "usage_hourly", "token_snapshots", "token_hourly",
-		"settings", "observations", "learning_runs", "learned_rules",
-		"observation_summaries", "tool_actions",
-		"memory_files", "optimization_runs", "optimization_suggestions",
-		"git_snapshots", "response_times", "context_savings_events",
+		"settings", "tool_actions",
+		"response_times", "context_savings_events",
 		"session_events", "skill_usages", "hook_invocations",
-		"rule_versions", "rule_evidence_citations", "rule_tombstones",
-		"operator_feedback", "evaluation_results", "reviewer_overrides",
 		"model_usage_observations", "model_observation_sources",
 		"model_backfill_state", "model_usage_hourly", "runtime_hourly",
 		"runtime_turn_state",
@@ -586,20 +572,12 @@ def populate_settings(conn: sqlite3.Connection) -> None:
 	]
 
 	settings = [
-		("learning.enabled", "true"),
-		("learning.trigger_mode", "periodic"),
-		("learning.periodic_minutes", "180"),
-		("learning.min_observations", "50"),
-		("learning.min_confidence", "0.95"),
 		("app.theme", "dark"),
 		# Marketing screenshots are taken at a roomy window size.
 		("app.window_width", "1280"),
 		("app.window_height", "800"),
 		# Enable brevity so the demo reflects the recommended profile.
 		("feature.brevity.enabled", "true"),
-		# The production migration archives pre-governance rule files once. Demo
-		# rules are current fixtures, not legacy input, so keep them live.
-		("legacy_rules_archived", "1"),
 		# Suppress the AppImage first-run desktop-integration prompt (modal dialog).
 		("appimage.integration", "declined"),
 		# Self-render claude + codex as installed/enabled.
@@ -610,279 +588,6 @@ def populate_settings(conn: sqlite3.Connection) -> None:
 		settings,
 	)
 	print(f"  settings: {len(settings)} rows")
-
-
-# ── 6. observations ───────────────────────────────────────────────────────────
-
-def populate_observations(conn: sqlite3.Connection) -> None:
-	rows = []
-	start = NOW - timedelta(days=3)
-	for i in range(500):
-		t = start + timedelta(seconds=i * 60 + random.randint(0, 30))
-		session_id = rand_session() if i % 25 == 0 else rows[-1][0] if rows else rand_session()
-		tool = random.choice(TOOLS)
-		project = random.choice(PROJECTS)
-		tool_input = json.dumps({
-			"file_path": f"{project}/src/main.py",
-			"old_string": "# old code",
-			"new_string": "# new code",
-		}) if tool in ("Edit", "Write") else json.dumps({"command": "cargo build"})
-		rows.append((
-			session_id,
-			ts(t),
-			random.choice(HOOK_PHASES),
-			tool,
-			tool_input,
-			project,
-		))
-
-	conn.executemany(
-		"INSERT INTO observations "
-		"(session_id, timestamp, hook_phase, tool_name, tool_input, cwd) "
-		"VALUES (?, ?, ?, ?, ?, ?)",
-		rows,
-	)
-	print(f"  observations: {len(rows)} rows")
-
-
-# ── 7. learning_runs ──────────────────────────────────────────────────────────
-
-def populate_learning_runs(conn: sqlite3.Connection) -> list[int]:
-	run_data = [
-		("periodic", 120, 3, 1, 4200, "completed", None,
-		 '["Analyzing observations","Generating rules","Saving rules"]',
-		 '[{"name":"observations","status":"completed"},{"name":"git","status":"completed"}]'),
-		("periodic", 85, 2, 0, 3100, "completed", None,
-		 '["Analyzing observations","Generating rules","Saving rules"]',
-		 '[{"name":"observations","status":"completed"}]'),
-		("on-demand", 210, 5, 2, 8900, "completed", None,
-		 '["Analyzing observations","Generating rules","Saving rules","Validating"]',
-		 '[{"name":"observations","status":"completed"},{"name":"git","status":"completed"},{"name":"memory","status":"completed"}]'),
-		("periodic", 60, 1, 1, 2800, "completed", None,
-		 '["Analyzing observations","Generating rules"]',
-		 '[{"name":"observations","status":"completed"}]'),
-		("on-demand", 0, 0, 0, 500, "failed", "Not enough observations (need 50, have 0)",
-		 '["Analyzing observations"]',
-		 '[{"name":"observations","status":"failed"}]'),
-		("periodic", 150, 4, 3, 6500, "completed", None,
-		 '["Analyzing observations","Generating rules","Saving rules","Validating"]',
-		 '[{"name":"observations","status":"completed"},{"name":"git","status":"completed"}]'),
-	]
-	ids = []
-	for i, (trigger, analyzed, created, updated, duration, status, error, logs, phases) in enumerate(run_data):
-		created_at = ts(NOW - timedelta(hours=(len(run_data) - i) * 18))
-		cursor = conn.execute(
-			"INSERT INTO learning_runs "
-			"(trigger_mode, observations_analyzed, rules_created, rules_updated, "
-			" duration_ms, status, error, created_at, logs, phases) "
-			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-			(trigger, analyzed, created, updated, duration, status, error, created_at, logs, phases),
-		)
-		ids.append(cursor.lastrowid)
-	print(f"  learning_runs: {len(run_data)} rows")
-	return ids
-
-
-# ── 8. learned_rules ──────────────────────────────────────────────────────────
-
-RULE_DEFS = [
-	{
-		"name": "prefer-immutable-updates",
-		"scope": "shared",
-		"domain": "coding-style",
-		"confidence": 0.92,
-		"observation_count": 87,
-		"source": "observations",
-		"state": "confirmed",
-		"content": "# Prefer Immutable Updates\n\nAlways create new objects instead of mutating existing ones.\nUse spread operators, Object.assign(), or immutable helpers.\n",
-	},
-	{
-		"name": "use-async-await",
-		"scope": "claude",
-		"domain": "coding-style",
-		"confidence": 0.88,
-		"observation_count": 64,
-		"source": "observations",
-		"state": "confirmed",
-		"content": "# Use Async/Await\n\nPrefer async/await over .then() chains for Promise handling.\nThis improves readability and error handling.\n",
-	},
-	{
-		"name": "small-focused-functions",
-		"scope": "claude",
-		"domain": "coding-style",
-		"confidence": 0.79,
-		"observation_count": 45,
-		"source": "observations",
-		"state": "emerging",
-		"content": "# Small Focused Functions\n\nKeep functions under 50 lines. Extract helpers for complex logic.\nOne function, one responsibility.\n",
-	},
-	{
-		"name": "validate-inputs-at-boundary",
-		"scope": "shared",
-		"domain": "security",
-		"confidence": 0.95,
-		"observation_count": 103,
-		"source": "observations",
-		"state": "confirmed",
-		"content": "# Validate Inputs at Boundaries\n\nAlways validate user input and external data at system entry points.\nUse schema-based validation (e.g., Zod for TypeScript).\n",
-	},
-	{
-		"name": "native-python-types",
-		"scope": "codex",
-		"domain": "coding-style",
-		"confidence": 0.83,
-		"observation_count": 58,
-		"source": "git",
-		"state": "emerging",
-		"content": "# Native Python Types\n\nUse native Python 3.10+ type annotations.\nPrefer `list[str]` over `List[str]`, `str | None` over `Optional[str]`.\n",
-	},
-	{
-		"name": "avoid-blanket-exceptions",
-		"scope": "codex",
-		"domain": "error-handling",
-		"confidence": 0.91,
-		"observation_count": 72,
-		"source": "observations",
-		"state": "confirmed",
-		"content": "# Avoid Blanket Exception Catches\n\nNever catch bare `except Exception`. Always catch specific exceptions.\nLet unexpected errors bubble up for better debugging.\n",
-	},
-	{
-		"name": "tabs-over-spaces",
-		"scope": "claude",
-		"domain": "formatting",
-		"confidence": 0.97,
-		"observation_count": 200,
-		"source": "observations",
-		"state": "confirmed",
-		"content": "# Tabs Over Spaces\n\nUse tabs for indentation, not spaces.\nConfigure your editor and linter accordingly.\n",
-	},
-	{
-		"name": "no-console-log-in-production",
-		"scope": "claude",
-		"domain": "coding-style",
-		"confidence": 0.71,
-		"observation_count": 38,
-		"source": "observations",
-		"state": "emerging",
-		"is_anti_pattern": True,
-		"content": "# No console.log in Production\n\nRemove console.log statements before committing.\nUse proper logging libraries with log levels instead.\n",
-	},
-]
-
-LEARNED_DIR: Path = DEFAULT_RULES_DIR
-
-
-# Rules root -> scope directory, and the `provider_scope` JSON each one means.
-# Demo mode collapses every scope under the resolved rules root
-# (learning.rs::learned_rules_dir_for_scope), and the reconciler infers a
-# rule's scope from which of those three directories holds its `.md`
-# (storage.rs::inferred_rule_provider_scope) — so the directory and the DB
-# column have to agree or the next reconcile rewrites the row.
-RULE_SCOPE_DIRS = {
-	"claude": '["claude"]',
-	"codex": '["codex"]',
-	"shared": '["claude","codex"]',
-}
-
-
-def populate_learned_rules(conn: sqlite3.Connection) -> None:
-	LEARNED_DIR.mkdir(parents=True, exist_ok=True)
-	for scope in RULE_SCOPE_DIRS:
-		(LEARNED_DIR / scope).mkdir(parents=True, exist_ok=True)
-
-	# A rule reads as ACTIVE when it has a `file_path` and a non-terminal state
-	# (types.ts::isActiveRule), and the app only ever finds a rule file inside
-	# one of the three scope directories above. A confirmed rule therefore gets
-	# its `.md` written into its scope directory; an emerging one gets NO file
-	# and an empty `file_path`, which is exactly how the app stores a
-	# discovered-but-unpromoted candidate. Writing candidate files flat in the
-	# rules root would leave orphans the app never scans.
-	rows = []
-	written = 0
-	for rule in RULE_DEFS:
-		scope = rule["scope"]
-		is_active = rule.get("state") == "confirmed"
-		file_path = ""
-		if is_active:
-			path = LEARNED_DIR / scope / f"{rule['name']}.md"
-			path.write_text(rule["content"])
-			file_path = str(path)
-			written += 1
-
-		age_days = random.randint(1, 30)
-		created_at = ts(NOW - timedelta(days=age_days))
-		updated_at = ts(NOW - timedelta(days=random.randint(0, age_days)))
-		last_evidence_at = updated_at
-
-		confidence = rule["confidence"]
-		alpha = confidence * 10
-		beta = (1 - confidence) * 10
-
-		rows.append((
-			rule["name"],
-			rule["domain"],
-			confidence,
-			rule["observation_count"],
-			file_path,
-			created_at,
-			updated_at,
-			rule["source"],
-			alpha,
-			beta,
-			last_evidence_at,
-			rule.get("state", "emerging"),
-			None,  # project
-			1 if rule.get("is_anti_pattern") else 0,
-			None,  # confirmed_projects
-			RULE_SCOPE_DIRS[scope],
-			# An on-disk rule is `lifecycle='active'` (storage.rs promote path);
-			# an unpromoted one stays a candidate. Storing the body for both is
-			# what lets a discovered card expand without a file to read.
-			"active" if is_active else "candidate",
-			rule["content"],
-			hashlib.sha256(rule["content"].encode()).hexdigest(),
-		))
-
-	conn.executemany(
-		"INSERT OR IGNORE INTO learned_rules "
-		"(name, domain, confidence, observation_count, file_path, "
-		" created_at, updated_at, source, alpha, beta_param, last_evidence_at, "
-		" state, project, is_anti_pattern, confirmed_projects, provider_scope, "
-		" lifecycle, content, content_hash) "
-		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		rows,
-	)
-	print(
-		f"  learned_rules: {len(rows)} rows  ({written} active .md files under "
-		f"{LEARNED_DIR}/{{{','.join(RULE_SCOPE_DIRS)}}}, "
-		f"{len(rows) - written} discovered candidates)"
-	)
-
-
-# ── 10. observation_summaries ─────────────────────────────────────────────────
-
-def populate_observation_summaries(conn: sqlite3.Connection) -> None:
-	periods = ["1h", "24h", "7d", "30d"]
-	rows = []
-	for period in periods:
-		for project in PROJECTS + [None]:
-			tool_counts = json.dumps({tool: random.randint(1, 50) for tool in TOOLS})
-			total = random.randint(20, 300)
-			rows.append((
-				period,
-				project,
-				tool_counts,
-				random.randint(0, 10),
-				total,
-			))
-
-	conn.executemany(
-		"INSERT OR IGNORE INTO observation_summaries "
-		"(period, project, tool_counts, error_count, total_observations) "
-		"VALUES (?, ?, ?, ?, ?)",
-		rows,
-	)
-	print(f"  observation_summaries: {len(rows)} rows")
 
 
 def populate_skill_usages(conn: sqlite3.Connection) -> None:
@@ -1172,212 +877,22 @@ def populate_tool_actions(conn: sqlite3.Connection) -> None:
 	)
 
 
-# ── 12. memory_files ──────────────────────────────────────────────────────────
+# ── 12. pi home ───────────────────────────────────────────────────────────────
 
-def populate_memory_files(conn: sqlite3.Connection) -> None:
-	memory_file_names = [
-		"CLAUDE.md", "memory/MEMORY.md", ".claude/commands/deploy.md",
-		".claude/commands/test.md", "docs/architecture.md",
-	]
-	rows = []
-	for project in PROJECTS:
-		for fname in memory_file_names:
-			file_path = f"{project}/{fname}"
-			content = f"# {fname}\n\nProject memory for {project}."
-			content_hash = hashlib.sha256(content.encode()).hexdigest()
-			last_scanned = ts(NOW - timedelta(hours=random.randint(0, 48)))
-			rows.append((project, file_path, content_hash, last_scanned))
+def populate_pi_home() -> None:
+	"""Create the fictional Pi home that lets Settings show Pi as enabled.
 
-	conn.executemany(
-		"INSERT OR IGNORE INTO memory_files "
-		"(project_path, file_path, content_hash, last_scanned_at) "
-		"VALUES (?, ?, ?, ?)",
-		rows,
-	)
-	print(f"  memory_files: {len(rows)} rows")
-
-
-# One memory document per seeded project. The Memories panel's "All Projects
-# (N)" is the SUM of per-project context files, so one file each is what makes
-# it read (4) — as long as the global CLAUDE.md that `claude_setup` recreates
-# on every launch is removed, because that file is counted once per project.
-# `type:` drives the badge and `description:` the one-line subtitle.
-MEMORY_DOCS = [
-	(
-		"/home/alex/quill", "architecture.md", "context",
-		"How the collector, store and widget split responsibility.",
-		"# Architecture\n\nThe collector writes snapshots, the store owns\n"
-		"aggregation, and the widget only reads. Nothing in the UI layer\n"
-		"queries the database directly.\n",
-	),
-	(
-		"/home/alex/gateway", "routing.md", "convention",
-		"Route naming, versioning and deprecation rules.",
-		"# Routing Conventions\n\nRoutes are versioned by prefix and never\n"
-		"renamed in place. A retired route answers with a deprecation header\n"
-		"for one release before it is removed.\n",
-	),
-	(
-		"/home/alex/pipeline", "ingest.md", "context",
-		"Batch sizes, retry policy and the replay window.",
-		"# Ingest\n\nBatches cap at 500 records. A failed batch retries three\n"
-		"times with backoff, then lands in the replay queue with its offset\n"
-		"so a rerun is exact rather than approximate.\n",
-	),
-	(
-		"/home/alex/dashboard", "components.md", "convention",
-		"Component structure, prop shape and state boundaries.",
-		"# Components\n\nOne component per file, props typed at the boundary,\n"
-		"no state above the screen that owns it. Shared primitives live in\n"
-		"the kit and never import from a screen.\n",
-	),
-]
-
-
-def populate_memory_markdown() -> None:
-	"""Write the per-project memory documents the Memories panel lists.
-
-	memory_optimizer::memory_dir resolves these under `dirs::home_dir()` — NOT
-	through QUILL_CLAUDE_PROJECTS_DIR — so a demo that isolates HOME has to be
-	handed that HOME here or the panel photographs empty. The slug is the
-	project path with `/` replaced by `-`, matching
-	memory_optimizer::project_path_to_slug.
-
-	Skipped unless --home-dir is passed, so a default run never writes
-	fictional projects into the maintainer's real ~/.claude.
+	Skipped unless --home-dir is passed, so a default run never writes into the
+	maintainer's real home directory.
 	"""
-	if MEMORY_HOME is None:
-		print("  memory docs: skipped (--home-dir not set)")
+	if HOME_DIR is None:
+		print("  pi home: skipped (--home-dir not set)")
 		return
 
 	# The container supplies a harmless `pi --version` stub. Pair it with a
 	# fictional Pi home so Settings can show the current integration as enabled.
-	(MEMORY_HOME / ".pi" / "agent" / "sessions").mkdir(parents=True, exist_ok=True)
-
-	written = 0
-	for project, file_name, memory_type, description, body in MEMORY_DOCS:
-		slug = project.replace("/", "-")
-		directory = MEMORY_HOME / ".claude" / "projects" / slug / "memory"
-		directory.mkdir(parents=True, exist_ok=True)
-		(directory / file_name).write_text(
-			f"---\ntype: {memory_type}\ndescription: {description}\n---\n\n{body}"
-		)
-		written += 1
-
-	print(f"  memory docs: {written} files under {MEMORY_HOME}/.claude/projects/")
-
-
-# ── 13 + 14. optimization_runs + optimization_suggestions ────────────────────
-
-def populate_optimization(conn: sqlite3.Connection) -> None:
-	action_types = ["update_memory", "merge_memory", "create_memory", "delete_memory"]
-	statuses = ["completed", "completed", "completed", "failed"]
-	suggestion_statuses = ["pending", "applied", "dismissed", "pending"]
-
-	run_rows = []
-	for project in PROJECTS:
-		for i in range(2):
-			started = NOW - timedelta(hours=random.randint(1, 120))
-			completed = started + timedelta(seconds=random.randint(5, 60))
-			context_sources = json.dumps({
-				"session_history": random.randint(5, 30),
-				"git_analysis": random.randint(1, 10),
-			})
-			run_rows.append((
-				project,
-				random.choice(["manual", "periodic", "post-session"]),
-				random.randint(3, 12),
-				random.randint(0, 5),
-				context_sources,
-				random.choice(statuses),
-				None,
-				ts(started),
-				ts(completed),
-			))
-
-	run_ids = []
-	for row in run_rows:
-		cursor = conn.execute(
-			"INSERT INTO optimization_runs "
-			"(project_path, trigger, memories_scanned, suggestions_created, "
-			" context_sources, status, error, started_at, completed_at) "
-			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-			row,
-		)
-		run_ids.append((cursor.lastrowid, row[0]))
-
-	print(f"  optimization_runs: {len(run_rows)} rows")
-
-	sug_rows = []
-	for run_id, project in run_ids:
-		for _ in range(random.randint(0, 3)):
-			fname = random.choice(["CLAUDE.md", "memory/MEMORY.md", "docs/notes.md"])
-			target = f"{project}/{fname}"
-			original = "# Old content\n\nSome notes here."
-			proposed = "# Updated content\n\nImproved notes here."
-			diff = "@@ -1,2 +1,2 @@\n-# Old content\n+# Updated content"
-			created_at = ts(NOW - timedelta(hours=random.randint(0, 48)))
-			sug_rows.append((
-				run_id, project,
-				random.choice(action_types),
-				target,
-				"Consolidate duplicate memory entries for clarity.",
-				proposed,
-				random.choice(suggestion_statuses),
-				created_at,
-				original,
-				diff,
-				json.dumps({"original_path": target, "original_content": original}),
-				rand_hex(8),
-			))
-
-	conn.executemany(
-		"INSERT INTO optimization_suggestions "
-		"(run_id, project_path, action_type, target_file, reasoning, proposed_content, "
-		" status, created_at, original_content, diff_summary, backup_data, group_id) "
-		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-		sug_rows,
-	)
-	print(f"  optimization_suggestions: {len(sug_rows)} rows")
-
-
-# ── 15. git_snapshots ─────────────────────────────────────────────────────────
-
-def populate_git_snapshots(conn: sqlite3.Connection) -> None:
-	rows = []
-	for project in PROJECTS:
-		commits = []
-		for i in range(random.randint(10, 30)):
-			t = NOW - timedelta(days=random.randint(0, 90))
-			commits.append({
-				"hash": rand_hex(40),
-				"message": random.choice([
-					"feat: add new feature",
-					"fix: resolve bug in parser",
-					"refactor: extract utility functions",
-					"docs: update readme",
-					"chore: bump dependencies",
-					"perf: optimize database queries",
-				]),
-				"author": random.choice(["Alex Smith", "Jordan Lee", "Casey Brown"]),
-				"timestamp": ts(t),
-			})
-		raw_data = json.dumps({"commits": commits, "branches": ["main", "develop"]})
-		rows.append((
-			project,
-			commits[0]["hash"],
-			len(commits),
-			raw_data,
-			ts(NOW - timedelta(hours=random.randint(0, 24))),
-		))
-
-	conn.executemany(
-		"INSERT OR IGNORE INTO git_snapshots "
-		"(project, commit_hash, commit_count, raw_data, created_at) "
-		"VALUES (?, ?, ?, ?, ?)",
-		rows,
-	)
-	print(f"  git_snapshots: {len(rows)} rows")
+	(HOME_DIR / ".pi" / "agent" / "sessions").mkdir(parents=True, exist_ok=True)
+	print(f"  pi home: {HOME_DIR}/.pi/agent/sessions")
 
 
 # ── 16. response_times ────────────────────────────────────────────────────────
@@ -2844,10 +2359,6 @@ def parse_args() -> argparse.Namespace:
 		help="Quill executable used to initialize and migrate usage.db.",
 	)
 	parser.add_argument(
-		"--rules-dir", type=Path, default=None,
-		help="Directory to write sample learned-rule .md files into. Default: ~/.claude/rules/learned/.",
-	)
-	parser.add_argument(
 		"--projects-dir", type=Path, default=None,
 		help="Directory to write fictional Claude session JSONL files into. Default: ~/.claude/projects/.",
 	)
@@ -2858,9 +2369,8 @@ def parse_args() -> argparse.Namespace:
 	parser.add_argument(
 		"--home-dir", type=Path, default=None,
 		help=(
-			"Isolated HOME to write per-project memory documents into "
-			"(<home>/.claude/projects/<slug>/memory/). Omit to skip them — the "
-			"app resolves memory files from the real home directory."
+			"Isolated HOME to create the fictional Pi home in "
+			"(<home>/.pi/agent/sessions/). Omit to skip it."
 		),
 	)
 	parser.add_argument(
@@ -2898,9 +2408,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-	global DB_PATH, BAK_PATH, LEARNED_DIR, PROJECTS_DIR, CODEX_SESSIONS_DIR
+	global DB_PATH, BAK_PATH, PROJECTS_DIR, CODEX_SESSIONS_DIR
 	global QUIET, NO_BACKUP, USING_OVERRIDE, SKIP_PROJECTS, MODEL_FIXTURE_MODE
-	global MEMORY_HOME
+	global HOME_DIR
 
 	args = parse_args()
 
@@ -2916,15 +2426,13 @@ def main() -> None:
 	)
 
 	data_dir = args.data_dir if args.data_dir is not None else DEFAULT_DATA_DIR
-	rules_dir = args.rules_dir if args.rules_dir is not None else DEFAULT_RULES_DIR
 	projects_dir = args.projects_dir if args.projects_dir is not None else DEFAULT_PROJECTS_DIR
 
 	DB_PATH = data_dir / "usage.db"
 	BAK_PATH = DB_PATH.with_suffix(".db.bak")
-	LEARNED_DIR = rules_dir
 	PROJECTS_DIR = projects_dir
 	CODEX_SESSIONS_DIR = args.codex_sessions_dir
-	MEMORY_HOME = args.home_dir
+	HOME_DIR = args.home_dir
 	quill_bin = resolve_quill_bin(args.bin)
 
 	random.seed(args.seed)
@@ -2932,7 +2440,6 @@ def main() -> None:
 	log(f"\nQuill Dummy Data Seeder")
 	log(f"DB path:    {DB_PATH}")
 	log(f"Quill bin:  {quill_bin}")
-	log(f"Rules path: {LEARNED_DIR}")
 	if CODEX_SESSIONS_DIR is not None:
 		log(f"Codex path: {CODEX_SESSIONS_DIR}")
 	if USING_OVERRIDE:
@@ -2972,16 +2479,9 @@ def main() -> None:
 		session_windows = populate_token_snapshots(conn)
 		populate_token_hourly(conn)
 		populate_settings(conn)
-		populate_observations(conn)
-		populate_learning_runs(conn)
-		populate_learned_rules(conn)
-		populate_observation_summaries(conn)
 		populate_skill_usages(conn)
 		populate_tool_actions(conn)
-		populate_memory_files(conn)
-		populate_memory_markdown()
-		populate_optimization(conn)
-		populate_git_snapshots(conn)
+		populate_pi_home()
 		populate_response_times(conn, session_windows)
 		populate_context_savings_events(conn)
 		populate_session_events(conn)
@@ -3023,13 +2523,12 @@ def main() -> None:
 	if USING_OVERRIDE:
 		print(f"Sandbox seeded:")
 		print(f"  data:     {DB_PATH}")
-		print(f"  rules:    {LEARNED_DIR}")
 		if not SKIP_PROJECTS:
 			print(f"  projects: {PROJECTS_DIR}")
 			if CODEX_SESSIONS_DIR is not None:
 				print(f"  codex:    {CODEX_SESSIONS_DIR}")
-		if MEMORY_HOME is not None:
-			print(f"  home:     {MEMORY_HOME}")
+		if HOME_DIR is not None:
+			print(f"  home:     {HOME_DIR}")
 	elif BAK_PATH.exists():
 		print("To restore the original DB, STOP QUILL FIRST then run:")
 		print(f"  pkill -f quill; sleep 1; cp {BAK_PATH} {DB_PATH}")

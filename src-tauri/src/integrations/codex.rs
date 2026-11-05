@@ -76,9 +76,8 @@ pub(crate) fn is_supported_hook_event(event: &str) -> bool {
 // entry on reinstall regardless of the active feature set so flipping a
 // feature off does not leave the corresponding script orphaned in
 // `~/.config/quill/scripts/`.
-const ALL_MANAGED_SCRIPT_FILES: [&str; 7] = [
+const ALL_MANAGED_SCRIPT_FILES: [&str; 6] = [
     "lib.cjs",
-    "observe.cjs",
     "report-tokens.cjs",
     "session-sync.cjs",
     "context-router.cjs",
@@ -91,15 +90,8 @@ const ALL_MANAGED_SCRIPT_FILES: [&str; 7] = [
     "hook-observe.cjs",
 ];
 
-// Per-feature subsets used to decide which files to deploy for the current
-// `IntegrationFeatures`. Same logic as the Claude installer.
-fn base_scripts_for(features: IntegrationFeatures) -> Vec<&'static str> {
-    let mut scripts: Vec<&'static str> = vec!["lib.cjs", "report-tokens.cjs", "session-sync.cjs"];
-    if features.activity_tracking {
-        scripts.push("observe.cjs");
-    }
-    scripts
-}
+// Scripts deployed for every Codex install regardless of feature flags.
+const BASE_SCRIPTS: [&str; 3] = ["lib.cjs", "report-tokens.cjs", "session-sync.cjs"];
 
 // Feature 009: scripts deployed for the Hooks-breakdown telemetry path.
 // Gated on `activity_tracking` so users who opt out of tool observation
@@ -382,7 +374,7 @@ fn verify_with_paths(
 ) -> Result<(), String> {
     let mut missing = Vec::new();
 
-    let expected_base = base_scripts_for(features);
+    let expected_base = BASE_SCRIPTS;
     for script in &expected_base {
         if !scripts_dir().join(script).exists() {
             missing.push((*script).to_string());
@@ -1355,7 +1347,7 @@ fn deploy_files(
         let staged_templates = StagedDirectory::new(deployment_targets[1].clone())?;
         let staged_mcp = StagedDirectory::new(deployment_targets[2].clone())?;
 
-        let base_scripts = base_scripts_for(features);
+        let base_scripts = BASE_SCRIPTS;
         copy_named_files(
             &codex_source.join("scripts"),
             staged_scripts.path(),
@@ -1432,7 +1424,6 @@ fn remove_context_mcp_tool(mcp_root: &Path) -> Result<(), String> {
 }
 
 fn build_codex_hook_groups(features: IntegrationFeatures) -> Vec<CodexHookGroup> {
-    let observe_command = format!("node {}", shell_quote(&scripts_dir().join("observe.cjs")));
     let context_router_command = format!(
         "node {}",
         shell_quote(&scripts_dir().join("context-router.cjs"))
@@ -1464,27 +1455,6 @@ fn build_codex_hook_groups(features: IntegrationFeatures) -> Vec<CodexHookGroup>
             }],
         },
     ];
-
-    // observe.cjs hooks ride with activity tracking; session sync and token
-    // reporting remain independent of live tool-call telemetry.
-    if features.activity_tracking {
-        groups.push(CodexHookGroup {
-            event: "PreToolUse",
-            matcher: Some("Bash|apply_patch".to_string()),
-            hooks: vec![CodexHookCommand {
-                command: observe_command.clone(),
-                timeout: 3,
-            }],
-        });
-        groups.push(CodexHookGroup {
-            event: "PostToolUse",
-            matcher: Some("Bash|apply_patch".to_string()),
-            hooks: vec![CodexHookCommand {
-                command: observe_command,
-                timeout: 3,
-            }],
-        });
-    }
 
     groups.push(CodexHookGroup {
         event: "Stop",

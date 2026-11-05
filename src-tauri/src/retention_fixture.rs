@@ -512,6 +512,10 @@ pub fn build_retention_fixture(
     let mut conn = Connection::open(&db_path)?;
     conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
     write_corpus(&mut conn, &plan)?;
+    // Fold the seeded corpus into the main file so a file-size reading taken
+    // before maintenance covers the rows the fixture wrote, not just the
+    // schema `Storage::init` left behind.
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
     drop(conn);
 
     Ok(RetentionFixture {

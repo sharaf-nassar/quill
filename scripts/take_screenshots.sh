@@ -5,15 +5,15 @@
 #
 # ── Why this script does not click coordinates ────────────────────────────────
 # The main window *is* the widget now: 360px wide by default, freely resizable,
-# and decorationless. The old titlebar strip of Live/Analytics/Learning/
+# and decorationless. The old titlebar strip of Live/Analytics/
 # Sessions buttons at fixed x-offsets no longer exists, and the two surfaces
 # that replaced it both move under the script's feet:
 #
 #   * The view dropdown sits in the band header *below* LIMITS, whose height is
 #     one row per enabled provider. Its y-position is a function of the
 #     dataset, not of the window.
-#   * Learning and Session Search are no longer their own windows; they are
-#     sections of one Manage workspace reached from a rail.
+#   * Session Search is no longer its own window; it is a section of one
+#     Manage workspace reached from a rail.
 #
 # So navigation is driven the way an operator drives it — keyboard first:
 #
@@ -48,8 +48,6 @@
 #   models.png              widget on the Models view
 #   analytics-context.png   widget on the Context view  (site anchor #context)
 #   sessions.png            Manage → Sessions, with a query and detail open
-#   learning.png            Manage → Learning → Rules
-#   memory.png              Manage → Learning → Memories
 #   settings.png            Manage → Settings → Integrations
 #   brevity.png             Manage → Settings → Context, scrolled to Brevity
 
@@ -377,18 +375,6 @@ capture_sessions() {
 	capture "$OUTDIR/sessions.png" "$MANAGE_WID"
 }
 
-capture_learning() {
-	select_section "Learning"
-	capture "$OUTDIR/learning.png" "$MANAGE_WID"
-}
-
-capture_memories() {
-	select_section "Learning"
-	click_in_window "$MANAGE_WID" 365 52 "$MANAGE_SCALE"
-	sleep "$DELAY_SECTION"
-	capture "$OUTDIR/memory.png" "$MANAGE_WID"
-}
-
 capture_settings() {
 	select_section "Settings"
 	click_in_window "$MANAGE_WID" 365 58 "$MANAGE_SCALE"
@@ -455,39 +441,31 @@ fi
 sleep 0.6
 
 echo ""
-echo "[1/8] sessions.png (Manage → Sessions, query + detail)"
+echo "[1/6] sessions.png (Manage → Sessions, query + detail)"
 capture_sessions
 
 echo ""
-echo "[2/8] learning.png (Manage → Learning → Rules)"
-capture_learning
-
-echo ""
-echo "[3/8] memory.png (Manage → Learning → Memories)"
-capture_memories
-
-echo ""
-echo "[4/8] settings.png (Manage → Settings → Integrations)"
+echo "[2/6] settings.png (Manage → Settings → Integrations)"
 capture_settings
 
 echo ""
-echo "[5/8] brevity.png (Manage → Settings → Context)"
+echo "[3/6] brevity.png (Manage → Settings → Context)"
 capture_brevity
 
 # ── Widget views ──────────────────────────────────────────────────────────────
 
 echo ""
-echo "[6/8] hero.png + live.png (Usage view)"
+echo "[4/6] hero.png + live.png (Usage view)"
 capture_view "$VIEW_ROW_USAGE" "Usage" "$OUTDIR/hero.png"
 cp "$OUTDIR/hero.png" "$OUTDIR/live.png"
 log "Saved: $OUTDIR/live.png (copy of hero.png)"
 
 echo ""
-echo "[7/8] models.png (Models view)"
+echo "[5/6] models.png (Models view)"
 capture_view "$VIEW_ROW_MODELS" "Models" "$OUTDIR/models.png"
 
 echo ""
-echo "[8/8] analytics-context.png (Context view)"
+echo "[6/6] analytics-context.png (Context view)"
 capture_view "$VIEW_ROW_CONTEXT" "Context" "$OUTDIR/analytics-context.png"
 
 # ── Done ──────────────────────────────────────────────────────────────────────

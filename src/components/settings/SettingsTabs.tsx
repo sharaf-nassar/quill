@@ -2,7 +2,6 @@ export type SettingsTabId =
   | "general"
   | "integrations"
   | "context"
-  | "learning"
   | "performance"
   | "web";
 
@@ -15,7 +14,6 @@ const TABS: ReadonlyArray<{ id: SettingsTabId; label: string }> = [
   { id: "general", label: "General" },
   { id: "integrations", label: "Integrations" },
   { id: "context", label: "Context" },
-  { id: "learning", label: "Learning" },
   { id: "performance", label: "Performance" },
   { id: "web", label: "Web" },
 ];

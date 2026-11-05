@@ -14,9 +14,6 @@ import type {
   HookBreakdown,
   HostBreakdown,
   IntegrationFeatures,
-  LearnedRule,
-  LearningRun,
-  LearningSettings,
   LlmRuntimeStats,
   ModelAnalyticsError,
   ModelAnalyticsErrorCode,
@@ -37,7 +34,6 @@ import type {
   SessionBreakdown,
   SessionContext,
   SkillBreakdown,
-  ToolCount,
   TokenDataPoint,
   TokenStats,
   TurnOutcomeCounts,
@@ -64,12 +60,6 @@ function marketingScreenshotMode(): boolean {
 // resets, verification stamps.
 const iso = (msAgo: number) => new Date(now - msAgo).toISOString();
 const isoIn = (msAhead: number) => new Date(now + msAhead).toISOString();
-// `created_at` columns are DB-populated by SQLite `datetime('now')`, which is a
-// space-separated naive-UTC string with NO "Z" (e.g. "2026-06-30 12:00:00").
-// utils/time.ts#timeAgo appends "Z" only to zone-less values, matching SQLite's
-// UTC semantics without corrupting the RFC3339 timestamps used elsewhere.
-const sqliteUtc = (msAgo: number) =>
-  new Date(now - msAgo).toISOString().replace("T", " ").slice(0, -5);
 
 // --- Range geometry (feature 018 — widget) ------------------------------------
 // The widget scopes every band by the same range toggle, including the new 6h
@@ -190,17 +180,8 @@ const integrationFeatures: IntegrationFeatures = {
 const runtimeSettings: RuntimeSettings = {
   liveUsageEnabled: true,
   liveUsageIntervalSeconds: 180,
-  ruleWatcherEnabled: true,
   alwaysOnTop: true,
   crashReportingEnabled: false,
-};
-
-const learningSettings: LearningSettings = {
-  enabled: true,
-  trigger_mode: "periodic",
-  periodic_minutes: 120,
-  min_observations: 25,
-  min_confidence: 0.6,
 };
 
 // --- Live usage (utilization is a 0–100 percentage; thresholds 50 / 80) -------
@@ -486,13 +467,6 @@ function llmRuntimeStats(range: string): LlmRuntimeStats {
   };
 }
 
-const topTools: ToolCount[] = [
-  { tool_name: "Bash", count: 1_842 },
-  { tool_name: "Edit", count: 1_204 },
-  { tool_name: "Read", count: 990 },
-  { tool_name: "Grep", count: 612 },
-];
-
 // --- Context savings ----------------------------------------------------------
 
 const contextSavings: ContextSavingsAnalytics = {
@@ -547,19 +521,6 @@ const contextSavings: ContextSavingsAnalytics = {
     { eventId: "ev3", provider: "codex", sessionId: "e5f6a7b8", hostname: "mbp.local", cwd: "/home/mamba/work/stable-api", timestamp: iso(38 * M), eventType: "router.denial", source: "bash", decision: "deny", category: "routing", reason: "large_output", delivered: false, indexedBytes: 96_000, returnedBytes: null, inputBytes: 96_000, tokensIndexedEst: 24_000, tokensReturnedEst: null, tokensSavedEst: 0, tokensPreservedEst: 0, estimateMethod: "bytes/4", estimateConfidence: "medium", sourceRef: null, createdAt: iso(38 * M) },
   ],
 };
-
-// --- Learning -----------------------------------------------------------------
-
-const learnedRules: LearnedRule[] = [
-  { name: "Prefer rg over grep for code search", domain: "shell", confidence: 0.92, observation_count: 41, file_path: "/rules/rg-over-grep.md", created_at: iso(6 * D), updated_at: iso(2 * H), state: "active", project: null, is_anti_pattern: false, source: "claude", content: null, provider_scope: ["claude", "codex"] },
-  { name: "Always run lat check before finishing", domain: "workflow", confidence: 0.81, observation_count: 28, file_path: "/rules/lat-check.md", created_at: iso(4 * D), updated_at: iso(20 * H), state: "active", project: "quill", is_anti_pattern: false, source: "claude", content: null, provider_scope: ["claude"] },
-  { name: "Avoid force-push on shared branches", domain: "git", confidence: 0.74, observation_count: 19, file_path: "", created_at: iso(3 * D), updated_at: iso(30 * H), state: "candidate", project: null, is_anti_pattern: true, source: "codex", content: "Discovered: 19 observations of reverted force-pushes.", provider_scope: ["codex"] },
-];
-
-const learningRuns: LearningRun[] = [
-  { id: 42, trigger_mode: "periodic", observations_analyzed: 184, rules_created: 2, rules_updated: 5, duration_ms: 41_200, status: "completed", error: null, logs: null, created_at: sqliteUtc(2 * H), phases: [{ name: "collect", status: "completed", duration_ms: 1_200, findings_count: 184 }, { name: "infer", status: "completed", duration_ms: 38_000, findings_count: 7 }], provider_scope: ["claude", "codex"], inference: { total_cost_usd: 0.142, total_duration_ms: 38_000, primary_model: "claude-opus-4-8", call_count: 4, failed_call_count: 0, calls: [] } },
-  { id: 41, trigger_mode: "on-demand", observations_analyzed: 96, rules_created: 1, rules_updated: 2, duration_ms: 22_800, status: "completed", error: null, logs: null, created_at: sqliteUtc(28 * H), phases: null, provider_scope: ["claude"] },
-];
 
 const searchResults: SearchResults = {
   hits: [
@@ -676,68 +637,6 @@ const searchContext: SessionContext = {
     },
   ],
 };
-
-const knownProjects = [
-  { path: "/workspace/quill", name: "quill", has_memories: true, memory_count: 1, is_custom: false, providers: ["claude"] },
-  { path: "/workspace/gateway", name: "gateway", has_memories: true, memory_count: 1, is_custom: false, providers: ["codex"] },
-  { path: "/workspace/pipeline", name: "pipeline", has_memories: true, memory_count: 1, is_custom: false, providers: ["claude", "codex"] },
-  { path: "/workspace/dashboard", name: "dashboard", has_memories: true, memory_count: 1, is_custom: false, providers: ["claude"] },
-];
-
-const memoryFiles = [
-  {
-    id: 1,
-    project_path: "/workspace/quill",
-    provider: "claude",
-    file_path: "/workspace/quill/memory/conventions.md",
-    file_name: "conventions.md",
-    content_hash: "mock-conventions",
-    last_scanned_at: iso(20 * M),
-    memory_type: "convention",
-    description: "Repository conventions and validation commands.",
-    content: "# Conventions\n\nUse focused diffs and run the repository checks before finishing.",
-    changed_since_last_run: false,
-  },
-  {
-    id: 2,
-    project_path: "/workspace/gateway",
-    provider: "codex",
-    file_path: "/workspace/gateway/memory/rate-limits.md",
-    file_name: "rate-limits.md",
-    content_hash: "mock-rate-limits",
-    last_scanned_at: iso(42 * M),
-    memory_type: "context",
-    description: "Quota windows and reset semantics for providers.",
-    content: "# Rate limits\n\nReset timestamps are end-exclusive and stored in UTC.",
-    changed_since_last_run: true,
-  },
-  {
-    id: 3,
-    project_path: "/workspace/pipeline",
-    provider: "claude",
-    file_path: "/workspace/pipeline/memory/data-prep.md",
-    file_name: "data-prep.md",
-    content_hash: "mock-data-prep",
-    last_scanned_at: iso(75 * M),
-    memory_type: "context",
-    description: "Data preparation workflow and fixture boundaries.",
-    content: "# Data preparation\n\nKeep production inputs separate from screenshot fixtures.",
-    changed_since_last_run: false,
-  },
-  {
-    id: 4,
-    project_path: "/workspace/dashboard",
-    provider: "claude",
-    file_path: "/workspace/dashboard/memory/components.md",
-    file_name: "components.md",
-    content_hash: "mock-components",
-    last_scanned_at: iso(2 * H),
-    memory_type: "convention",
-    description: "Shared component patterns and accessibility rules.",
-    content: "# Components\n\nPreserve keyboard behavior and semantic labels.",
-    changed_since_last_run: false,
-  },
-];
 
 // --- Session model analytics -------------------------------------------------
 
@@ -2620,8 +2519,6 @@ const fixtures: Record<string, FixtureHandler> = {
     : integrationFeatures,
   get_runtime_settings: () => runtimeSettings,
   set_runtime_settings: () => runtimeSettings,
-  get_learning_settings: () => learningSettings,
-  set_learning_settings: () => learningSettings,
   // web UI
   get_web_ui_config: () => ({
     config: webUiConfig,
@@ -2681,34 +2578,12 @@ const fixtures: Record<string, FixtureHandler> = {
   get_hook_breakdown: () => hookBreakdown,
   // stats
   get_llm_runtime_stats: (args) => llmRuntimeStats(rangeArg(args)),
-  get_top_tools: () => topTools,
-  get_observation_count: () => 184,
-  get_unanalyzed_observation_count: () => 12,
-  get_observation_sparkline: () => [4, 7, 5, 9, 6, 11, 8, 10, 12, 9, 7, 13],
   // context savings
   get_context_savings_analytics: () => contextSavings,
   // session model analytics
   get_model_usage_overview: (args) => createModelUsageOverviewFixture(args),
   get_turn_outcomes: (args) => createTurnOutcomesFixture(args),
   retry_model_history_backfill: () => retryModelHistoryBackfillFixture(),
-  // learning
-  get_learned_rules: () => learnedRules,
-  get_learning_runs: () => learningRuns,
-  read_rule_content: () => "# Rule\n\nSample rule content for browser preview.",
-  trigger_analysis: () => null,
-  promote_learned_rule: () => null,
-  delete_learned_rule: () => null,
-  submit_rule_feedback: () => null,
-  // memory
-  get_memory_files: (args) => memoryFiles.filter(
-    (file) => file.project_path === args?.projectPath,
-  ),
-  get_optimization_suggestions: () => [],
-  get_optimization_runs: () => [],
-  get_known_projects: () => knownProjects,
-  add_custom_project: () => null,
-  remove_custom_project: () => null,
-  trigger_memory_optimization: () => null,
   // sessions
   search_sessions: () => searchResults,
   get_search_facets: () => searchFacets,

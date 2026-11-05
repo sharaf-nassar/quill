@@ -1,6 +1,6 @@
 # Features
 
-Quill provides live usage monitoring, analytics, behavioral learning, session search, working-context preservation, and memory optimization.
+Quill provides live usage monitoring, analytics, session search, and working-context preservation.
 
 ## Live Usage View
 
@@ -250,56 +250,6 @@ The series panel toggles any line, ⌥-click solos one, and a solo is one click 
 
 The 3M range extends the frontend `ModelRange` union with `90d`; the backend `ModelRange` enum and every explorer source already answered `90d` with daily buckets, so no backend change was needed.
 
-## Learning System
-
-AI-powered behavioral pattern discovery that analyzes tool-use observations, git history, and recent session history to extract reusable rules.
-
-### How It Works
-
-Multi-stream LLM analysis in [[src-tauri/src/learning.rs]] combining tool-use observations, git commit patterns, and session insights. All inference goes through [[src-tauri/src/cc_client.rs]] (`claude` CLI headless mode); no direct Anthropic API calls.
-
-**Stream A** extracts patterns from provider-scoped tool-use observations collected by Claude or Codex hooks. **Stream B** analyzes git commit patterns via [[src-tauri/src/git_analysis.rs]]. **Stream C** ([[src-tauri/src/learning.rs#analyze_sessions_stream]]) derives session-insight patterns from Quill's own locally indexed session history — cross-project, provider-scoped, recency-capped, top-level sessions only, secret-redacted before inference — through the same `cc_client` path as Stream A/B (no external `claude /insights` command). All three streams emit the same `StreamFindings` shape, so any one alone can yield rules. A synthesis step combines findings and applies LLM verdicts on existing rules. Uses Sonnet 4.6 for extraction and, since feature 005 (US5 T060, H-7), the same pinned Sonnet 4.6 for synthesis (no rolling `sonnet` alias — single-model pipeline with stable cost attribution). Per-call structured metadata (tokens, model, durations, cost, cache stats) is captured into `learning_runs.inference_metadata` for every stream including `stream_c`; feature 005 (US5 T058, H-6) decodes that JSON tolerantly into a derived `RunInferenceSummary` rollup (total cost/duration, highest-cost `primary_model`, per-phase `calls`) surfaced on each `LearningRun` for the run-history UI — legacy/micro runs with no metadata decode to `None`, never an error.
-
-The `streams` `RunPhase` records its `status` from per-stream outcomes rather than from "the code reached the next line": if zero streams produced findings AND at least one stream's inference metadata record carries `success=false` (any `failure_kind`: spawn, timeout, schema, …), the phase is `failed` (rendered as the red ✗ in [[src/components/learning/RunHistory.tsx#phaseStatusDot]]); otherwise it is `completed` (✓), even when `findings_count == 0` (streams ran but extracted nothing). When the all-empty branch triggers, the top-level `learning_runs.error` column distinguishes "claude subprocesses failed" from "extracted nothing": it is set to `"All N streams failed (claude subprocess error: <comma-joined failure_kinds>). See run logs for stderr."` when every dispatched stream failed at the subprocess level, to a partial-failure variant when ≥1 stream failed AND ≥1 returned empty, or to the legacy `"No streams produced findings"` only when streams all ran cleanly with zero extracted patterns. The intent: the run-history banner names the actionable cause (e.g. a too-restrictive sandbox policy that SIGILLs the launcher) instead of collapsing to a misleading "empty" message.
-
-### Confidence Scoring
-
-Wilson lower-bound confidence scoring with a 90-day half-life freshness decay.
-
-States: **emerging** (new, low confidence), **confirmed** (high confidence, validated), **stale** (no recent observations), **invalidated** (contradicted by evidence). Anti-patterns are flagged separately.
-
-[[src-tauri/src/storage.rs#evidence_weighted_score]] is the single source of truth (both `get_learned_rules` read sites and the promotion gate route through it). Feature 005 US3 (C-3/M-4/FR-014/FR-017): `compute_state` adds a strong-contradiction override — `beta >= alpha AND beta >= 5.0` ⇒ `invalidated` regardless of Wilson confidence, ordered after the stale check and before the confidence bands. LLM verdicts on existing rules are not silently dropped: `support`/`contradict` adjust α/β by strength, an `irrelevant` verdict calls [[src-tauri/src/storage.rs#Storage#decay_rule_freshness]] (one 90-day half-life backward, clamped monotone-backward), and any unknown verdict string is logged rather than discarded. Operator accept/reject/bad feedback (FR-029) is the **primary** signal: [[src-tauri/src/storage.rs#Storage#submit_rule_feedback]] upserts `operator_feedback` and the scorer folds it into α/β with a weight (`W_op=50`, `bad`=`100`) that strictly dominates any single LLM verdict (≤1.0) or the raw self-rating — `accept`→large α, `reject`→large β (recoverable), `bad`→largest β plus a durable `rule_tombstones` row (`tombstoned_by='operator_bad'`). The raw extracting-model `confidence` no longer gates anything.
-
-### Trigger Modes
-
-Analysis can run **on-demand** (manual) or **periodic** (every N minutes). Configurable via `LearningSettings`.
-
-### UI
-
-The Learning section (in the [[frontend#Manage Workspace]]) has two tabs — **Rules** and **Memories** (memory optimization) — a provider filter for combined, Claude-only, or Codex-only views, and a Runs toggle that opens run history inline.
-
-The Rules tab splits rules into two sections: **Active Rules** (have `.md` files on disk) and **Discovered** (DB-only candidates). Both rules and runs show provider-scope badges so shared Claude-plus-Codex rules are distinct from provider-specific ones. A `StatusStrip` shows scoped observation counts and a "Run Analysis" button. A `RunHistory` panel docks inline as a right-side overlay over the content (toggled by the toolbar Runs button) and shows past runs with per-phase timing, provider scope, and real-time logs during active runs.
-
-### Rule Storage
-
-Rules are tracked in the `learned_rules` database table with `provider_scope` provenance and optionally written as `.md` files to provider-specific learned-rule directories.
-
-Each row carries a persisted `lifecycle` (`candidate → awaiting_review → active`, plus `rejected`/`suppressed`/`tombstoned`) that is distinct from the read-derived quality `state`. Analysis NEVER writes a `.md` (feature 005 US2 T025, FR-007): extraction only persists DB `candidate` rows. A global `.md` is authored exclusively by the human-gated approval path. Claude-only rules live under `~/.claude/rules/learned/`, Codex-only rules under `~/.config/quill/learned-rules/codex/`, and shared rules under `~/.config/quill/learned-rules/shared/`. Suppression is durable via a name-keyed `rule_tombstones` table consulted at every name-addressed write/activation path, so a deleted pattern cannot be silently resurrected by re-extraction or reconcile.
-
-### Rule Watcher
-
-[[src-tauri/src/rule_watcher.rs]] monitors learned-rule directories for real-time filesystem changes using the `notify` crate.
-
-On Create/Remove/Modify events for `.md` files, a debounced (300ms) reconciliation pass diffs the DB against the filesystem via [[src-tauri/src/storage.rs#Storage#reconcile_learned_rules]]: new files are INSERTed as `lifecycle='candidate'` with frontmatter-parsed metadata (`source = 'manual'`) so they route into the review queue (never auto-active), a deleted file durably tombstones its row (`beta += 5.0`, `lifecycle='tombstoned'`, `rule_tombstones` row `tombstoned_by='reconcile_delete'`), and modified files have their `content`/`content_hash` updated. Steps 3a/3c skip names with an active tombstone or terminal lifecycle so suppression is never overridden. Emits `learning-updated` for instant UI refresh.
-
-### Rule Promotion
-
-Approval via [[src-tauri/src/storage.rs#Storage#promote_learned_rule]] is the SOLE writer of a global learned-rule `.md` (feature 005 US2 T029, FR-007/FR-008).
-
-The route from `candidate` to `awaiting_review` is evidence-grounded (feature 005 US3, C-3/H-1/H-2/M-3, FR-014..018). Every extracted/synthesized candidate carries machine-checkable `evidence_refs` (`{kind,id}`: Stream A injects the real `observations.id`, Stream B a git `%h` short-hash or the snapshot HEAD key, Stream C the indexed `session_id`). Before persistence [[src-tauri/src/storage.rs#Storage#resolve_evidence_refs]] resolves them; a candidate with no resolvable evidence is rejected and not stored (logged, skipped). [[src-tauri/src/storage.rs#Storage#persist_citations_and_advance_version]] writes a retention-proof `rule_evidence_citations` snapshot and repurposes the dead `confirmed_projects` column as the JSON array of distinct project paths among resolved observation citations. The ordering is strictly: `store_learned_rule` (α/β + content merge — always applied; it no longer bumps the version) → the new version's `rule_evidence_citations` are persisted → and ONLY THEN is the pending marker `current_version` advanced, all in one transaction via [[src-tauri/src/storage.rs#Storage#persist_citations_and_advance_version]] (feature 006 Follow-up B, R-B/C-B). This makes the invariant **`current_version` always resolves to a version that has its evidence citations** true by construction: a citation-write failure rolls the whole step back so neither the new rows nor the bump persist and the rule stays review-eligible on its prior snapshot (no transient concurrent-reader window and no permanently un-reviewable human-pending rule; merge-always is preserved because the merge committed separately). After that, [[src-tauri/src/storage.rs#Storage#eligible_for_review]] — one indexed point-read, no N+1, now always reading a cited version — sets `lifecycle='awaiting_review'` iff `evidence_weighted_score ≥ learning.min_eligibility` (Wilson scale, default **0.6**, legacy `learning.min_confidence` read as a fallback) AND `resolved_distinct_refs ≥ 3` AND `distinct_sources ≥ 1` AND `state != invalidated` AND not tombstoned. Each rule's *own* resolved-citation count drives its α/β (fixes the `observation_count=0` bug for Stream B/C-only rules). [[src-tauri/src/storage.rs#Storage#record_rule_reconciliation]] then deterministically supersedes duplicates (`lifecycle='superseded'` + `superseded_by`, survivor = higher evidence-weighted score, tie-broken by observation count then name) and flags conflicts (`lifecycle='conflict_flagged'` on both), so neither is independently surfaced.
-
-Promotion preconditions `lifecycle='awaiting_review'` and an inactive tombstone (else `Err`); the former eval-based regression gate was removed with the counterfactual harness, so promotion no longer consults evaluation results. It runs all DB mutations in ONE transaction — sets `file_path` and `lifecycle='active'`, appends an immutable `rule_versions` row (`change_kind='promote'`), records provenance (`origin_run_id/origin_model/origin_at`) plus a retention-proof `rule_evidence_citations` snapshot — and commits FIRST; only after the commit does it materialize the redacted + injection-sanitized `.md` in the scope dir (path-traversal-guarded) via a temp-file + atomic `rename`, so a crash never leaves a torn or provenance-less orphan file (a post-commit write failure returns `Err` and the dangling DB-active row is self-healed by reconcile step 3b). Re-derivation of a queued rule UPSERTs content (α/β merged in place, never a 2nd row, never overwriting an active `.md`) and the pending `current_version` is bumped only after the new version's `rule_evidence_citations` are persisted, atomically (feature 006 Follow-up B), so a queued rule is never silently stranded with a citation-less `current_version`. A one-time sentinel-guarded legacy archive-then-wipe in the [[src-tauri/src/storage.rs#Storage#init]] chain copies any pre-existing on-disk rules to a read-only manifested archive, deletes the live files, and tombstones their rows before the watcher starts.
-
 ## Transactional Pi Lifecycle
 
 [[src-tauri/src/server.rs#post_pi_track]] authenticates and bounds raw `/api/v1/pi/track` bytes before [[src-tauri/src/pi_tracking.rs#decode_protocol_v2_envelope]] validates protocol-2 metadata and closed lifecycle variants. Reporter, build, and capability values remain descriptive so older protocol-2 providers survive desktop upgrades.
@@ -348,7 +298,7 @@ The Quill MCP server exposes context tools beside the single `search_history` se
 
 Tools in [[src-tauri/claude-integration/mcp/tools/context.py]] can index text or files, fetch and cache web pages, run bounded commands, search indexed chunks, retrieve focused sources, inspect stats, and purge stored context. File-based tools resolve paths under the selected working directory before reading or preserving content.
 
-The session-history surface in [[src-tauri/claude-integration/mcp/tools/search.py]] is intentionally narrow: only `search_history` remains, after a 30-day usage audit showed the discovery, analytics, and drill-down tools (`list_projects`, `list_sessions`, `get_session_overview`, `get_session_context`, `get_file_history`, `get_branch_activity`, `find_related_sessions`, `get_token_usage`, `get_learned_rules`, `get_tool_details`, `get_index_status`) were called ≤20 times across all sessions tracked. Trimming the surface keeps the tool listing legible and reduces low-value tool-selection noise. `search_history` requests the shared compact search view, returning bounded snippets and provider/session/message identifiers instead of full stored bodies.
+The session-history surface in [[src-tauri/claude-integration/mcp/tools/search.py]] is intentionally narrow: only `search_history` remains, after a 30-day usage audit showed the discovery, analytics, and drill-down tools (`list_projects`, `list_sessions`, `get_session_overview`, `get_session_context`, `get_file_history`, `get_branch_activity`, `find_related_sessions`, `get_token_usage`, `get_tool_details`, `get_index_status`) were called ≤20 times across all sessions tracked. Trimming the surface keeps the tool listing legible and reduces low-value tool-selection noise. `search_history` requests the shared compact search view, returning bounded snippets and provider/session/message identifiers instead of full stored bodies.
 
 Large execution and batch outputs are stored as `source:N` and `chunk:N` refs. Responses return previews and snippets by default, while [[src-tauri/claude-integration/mcp/tools/context.py#quill_get_context_source]] retrieves bounded chunks when the model needs exact details.
 
@@ -400,40 +350,6 @@ The writer canonicalizes the target path before each write so a single underlyin
 
 When `AGENTS.md` is a symlink to `CLAUDE.md`, [[src-tauri/src/brevity.rs#apply_block]] takes the list of providers that should keep the block and uses canonical-path comparison so stripping one provider's block does not clobber a shared canonical file another still-enabled provider wants. MiniMax does not have a managed agent file; `apply_block` rejects it with an error before any disk write.
 
-## Memory Optimizer
-
-LLM-driven optimization of provider-aware memory and instruction files via [[src-tauri/src/memory_optimizer.rs]].
-
-### Scanning
-
-Recursively scans project directories for Quill memory files plus provider instruction files such as `CLAUDE.md` and `AGENTS.md`.
-
-Filters out denylisted patterns, minified code, and compiled files. Dynamic budget allocation changes based on whether memory files and instruction files are both present.
-
-### Analysis
-
-Assembles an LLM prompt with memory content, provider-scoped instruction files, learned rules, and instinct sections.
-
-Calls Sonnet 4.6 to generate provider-scoped optimization suggestions. Suggestion types: **Delete** (remove redundant), **Update** (improve content), **Merge** (combine related files), **Create** (add missing), **Flag** (needs human review).
-
-### Suggestion Lifecycle
-
-Suggestions follow a status flow: pending -> approved/denied, with backup for undo. Group operations allow batch approve/deny.
-
-Approved suggestions are executed (file written/deleted/merged), with original content backed up. Denied suggestions can be un-denied. Executed suggestions can be undone (restores from backup). Provider instruction-file execution and undo share the integration mutation guard with provider installers from staleness checks through filesystem and status writes; grouped execution holds the guard when any target is an instruction file. Undo of an instruction update restores the original only when live content still exactly matches the applied proposed content, rejecting stale undo rather than overwriting newer changes. Malformed LLM output is filtered before storage so the UI only surfaces actionable suggestions, and `MEMORY.md` is treated as a special index file that can be updated directly but not merged as a source.
-
-### UI
-
-The Memories tab in the Learning window shows a project selector, provider filter, instruction and memory file browser with content preview, and suggestion cards with actions.
-
-Supports custom project management, bulk operations, provider badges on files and suggestions, and approve/deny/undo per suggestion. The project selector opens on `All Projects` so the first view is the aggregated memory browser. The manage panel bulk delete acts on the current Memories selection, including aggregated deletion across `All Projects`, while still leaving instruction files untouched. Background learning refreshes update in place so the current project selection and expanded memory view do not snap back to the default project during polling. Bulk `Optimize All` runs keep the panel in a stable in-place state instead of flashing the all-projects browser as individual runs finish.
-
-### Prose Compression
-
-Optional caveman-compress pre-pass run from the Memories panel before the regular optimizer.
-
-[[src-tauri/src/memory_optimizer.rs#run_prose_compression]] drives the orchestrator in [[src-tauri/src/compress_prose.rs]], which rewrites every eligible memory file via Sonnet 4.6, validates the rewrite preserves headings, code blocks, URLs, file paths, and bullets, retries up to twice on validation or LLM error, and either commits the rewrite (leaving a `<file>.original.md` backup next to the compressed file) or restores the original. Skip rules in `compress_prose/detect.rs` exclude instruction files, files over 500 KB, files on the secrets denylist (paths under `.ssh`/`.aws`/`.gnupg`/`.kube`/`.docker`, basenames such as `.netrc`/`authorized_keys`/`known_hosts`, basenames containing `secret`/`credential`/`apikey`/`privatekey`, and `.env*` prefixes), files with non-prose extensions (code, config, markup, lock files), and files that already have an `.original.md` backup so a second pass is a no-op. The `trigger_memory_optimization` Tauri command takes an optional `compress_prose: bool` flag plumbed from the Memories panel checkbox, and progress streams over the existing `memory-optimizer-log` event.
-
 ## Settings Window
 
 The Settings section of the [[frontend#Manage Workspace]], opened by the titlebar cog (sliders icon), exposes every user-configurable feature toggle in one comprehensive surface, replacing the previous inline `ProviderMenu` popover.
@@ -442,18 +358,17 @@ The Settings section of the [[frontend#Manage Workspace]], opened by the titleba
 
 Rendered as the `settings` section of the Manage workspace ([[src/windows/ManageWindowView.tsx]]); the titlebar cog opens `manage` at that section (via a `manage:navigate` event when it is already open). The former standalone `?view=settings` window was retired.
 
-Settings is always reachable (the Manage workspace never gates it) so users can manage integrations and runtime preferences before any provider is enabled. The shell lives in [[src/windows/SettingsWindowView.tsx]]; the active tab is owned by the Manage shell and passed in, so a `settings:<tab>` deep link retargets an already-open workspace instead of being ignored by a mounted component's own state; its `.settings-tabs` flex container uses `nowrap` so the six top tabs never collapse onto a second row — six exceed the content pane at the Manage window's 720px floor, so the strip scrolls horizontally rather than wrapping or clipping a tab out of reach — and its own window chrome (titlebar/close) is suppressed via `manage.css` when embedded in the Manage content pane.
+Settings is always reachable (the Manage workspace never gates it) so users can manage integrations and runtime preferences before any provider is enabled. The shell lives in [[src/windows/SettingsWindowView.tsx]]; the active tab is owned by the Manage shell and passed in, so a `settings:<tab>` deep link retargets an already-open workspace instead of being ignored by a mounted component's own state; its `.settings-tabs` flex container uses `nowrap` so the five top tabs never collapse onto a second row; if they exceed the content pane at the Manage window's 720px floor, the strip scrolls horizontally rather than wrapping or clipping a tab out of reach — and its own window chrome (titlebar/close) is suppressed via `manage.css` when embedded in the Manage content pane.
 
 ### Tab Layout
 
-Top-tabs navigation hosts six panels: General, Integrations, Context, Learning, Performance, and Web.
+Top-tabs navigation hosts five panels: General, Integrations, Context, Performance, and Web.
 
 | Tab | Panel | Settings |
 | ----- | ------- | ---------- |
-| General | [[src/components/settings/GeneralTab.tsx]] | Always-on-top toggle, an Advanced section with the current-config summary and "Reset to defaults" button covering runtime and learning settings, a "Help improve Quill" toggle that drives the [[features#Crash Reporting]] opt-out, and an About section described in [[features#Settings Window#Version and Release Notes]] |
+| General | [[src/components/settings/GeneralTab.tsx]] | Always-on-top toggle, an Advanced section with the current-config summary and "Reset to defaults" button covering runtime settings only, a "Help improve Quill" toggle that drives the [[features#Crash Reporting]] opt-out, and an About section described in [[features#Settings Window#Version and Release Notes]] |
 | Integrations | [[src/components/settings/IntegrationsTab.tsx]] | Status provider selector, Rescan PATH, Activity tracking master toggle, per-provider enable/disable confirmations (with Pi executable-extension consent and MiniMax API key prompt), in-place MiniMax API-key edit form, and the CPA connection lifecycle |
 | Context | [[src/components/settings/ContextTab.tsx]] | Working Context Preservation global toggle, Context savings telemetry sub-toggle (gated on context preservation), and the [[features#Brevity Profile]] global toggle (gated on having any provider enabled), each with descriptive copy explaining what gets installed |
-| Learning | [[src/components/settings/LearningTab.tsx]] | Learning trigger mode, periodic enable, periodic interval, min observations, min confidence, plus the Rule Watcher master toggle |
 | Performance | [[src/components/settings/PerformanceTab.tsx]] | Live-usage refresh enable + interval (60–600s), model-index rebuild and committed progress from [[frontend#Frontend#Components#Model Rollup Maintenance]], manual database compaction, and the manual retention prune control described in [[frontend#Frontend#Components#Retention Control]] |
 | Web | [[src/components/settings/WebTab.tsx]] | The browser listener's enable toggle, port, host policy, pairing code, and listener status, described in [[features#Settings Window#Web UI Section]] |
 
@@ -607,7 +522,7 @@ Always-on background tasks expose enable/interval toggles through a single `Runt
 
 Always-on-top defaults to off on fresh installs and after Reset to defaults. Startup reads the same runtime settings as Settings and the titlebar, preserves saved `true` or `false` values, and initializes the main window and tray checkmark from that result. The old `widget_ui_v1` seed no longer writes an enabled preference.
 
-[[src-tauri/src/lib.rs#get_runtime_settings]] reads `live_usage.enabled`, `live_usage.interval_seconds`, `rule_watcher.enabled`, `always_on_top`, and `crash_reporting.opt_in` from SQLite. [[src-tauri/src/lib.rs#set_runtime_settings]] and the tray's Always-on-Top item both enter [[src-tauri/src/lib.rs#apply_runtime_settings]], whose nonblocking gate admits one writer, requires a live main window for a changed topmost value, applies that native request first, saves every runtime field atomically, synchronizes the tray checkmark, and emits `runtime-settings-updated` so [[src/hooks/useRuntimeSettings.ts#useRuntimeSettings]] mirrors the committed result. Concurrent IPC returns a busy error; a concurrent tray action restores its auto-toggled checkmark from committed settings without blocking the event-loop thread. The tray item's checked value is authoritative intent because it auto-toggles before its event; the backend does not invert a lagging native getter. A reported failure restores prior native, persisted, and checkitem state and emits no desired result. Tauri success does not prove compositor acknowledgement, so a platform window manager may still delay or ignore the request. Toggling `crash_reporting.opt_in` calls [[src-tauri/src/crash_reporting.rs#set_enabled]] immediately; live-usage values are reread each loop, and the rule-watcher flag still takes effect at next launch because `notify` holds an OS handle.
+[[src-tauri/src/lib.rs#get_runtime_settings]] reads `live_usage.enabled`, `live_usage.interval_seconds`, `always_on_top`, and `crash_reporting.opt_in` from SQLite. [[src-tauri/src/lib.rs#set_runtime_settings]] and the tray's Always-on-Top item both enter [[src-tauri/src/lib.rs#apply_runtime_settings]], whose nonblocking gate admits one writer, requires a live main window for a changed topmost value, applies that native request first, saves every runtime field atomically, synchronizes the tray checkmark, and emits `runtime-settings-updated` so [[src/hooks/useRuntimeSettings.ts#useRuntimeSettings]] mirrors the committed result. Concurrent IPC returns a busy error; a concurrent tray action restores its auto-toggled checkmark from committed settings without blocking the event-loop thread. The tray item's checked value is authoritative intent because it auto-toggles before its event; the backend does not invert a lagging native getter. A reported failure restores prior native, persisted, and checkitem state and emits no desired result. Tauri success does not prove compositor acknowledgement, so a platform window manager may still delay or ignore the request. Toggling `crash_reporting.opt_in` calls [[src-tauri/src/crash_reporting.rs#set_enabled]] immediately; live-usage values are reread each loop.
 
 ### MiniMax API Key Update
 

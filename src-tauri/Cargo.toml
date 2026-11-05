@@ -41,9 +41,7 @@ log = "0.4"
 rand = "0.8"
 subtle = "2"
 tantivy = "0.25"
-schemars = "1"
 sha2 = "0.10.9"
-similar = "2"
 regex = "1"
 walkdir = "2"
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
@@ -54,9 +52,6 @@ rust-embed = { version = "8.12.0", features = ["mime-guess"] }
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["signal", "process"] }
 libc = "0.2"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-landlock = "0.4.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = "0.3"

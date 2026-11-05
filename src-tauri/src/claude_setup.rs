@@ -323,8 +323,9 @@ const ALL_MANAGED_SCRIPT_FILES: [&str; 6] = [
 ];
 
 // Per-feature subsets of the script list used to decide which files to deploy
-// for the current `IntegrationFeatures`. observe.cjs rides with activity
-// tracking; context-* scripts ride with context preservation; context
+// for the current `IntegrationFeatures`. observe.cjs (terminal hook fires for
+// the Hooks breakdown) rides with activity tracking; context-* scripts ride
+// with context preservation; context
 // telemetry can be disabled while context preservation stays on.
 fn base_scripts_for(features: IntegrationFeatures) -> Vec<&'static str> {
     let mut scripts: Vec<&'static str> =
@@ -1362,16 +1363,6 @@ fn expected_hook_groups(
             },
         },
     ];
-    if features.activity_tracking {
-        for event in ["PreToolUse", "PostToolUse", "PostToolUseFailure"] {
-            groups.push(ClaudeHookGroup {
-                event,
-                matcher: Some("*"),
-                source: HOOK_MARKER,
-                hooks: vec![observe.clone()],
-            });
-        }
-    }
     if features.context_preservation {
         groups.push(ClaudeHookGroup {
             event: "PreToolUse",
@@ -1947,7 +1938,7 @@ mod tests {
         );
 
         for event in ["PreToolUse", "PostToolUse", "PostToolUseFailure"] {
-            assert_eq!(observer_count(&enabled, event), 1, "{event}");
+            assert_eq!(observer_count(&enabled, event), 0, "{event}");
             assert_eq!(observer_count(&disabled, event), 0, "{event}");
         }
         for event in ["Stop", "StopFailure", "SessionEnd"] {

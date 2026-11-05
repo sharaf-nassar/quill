@@ -73,24 +73,6 @@ it("extracts the newest valid token usage across malformed trailing records", ()
   assert(tokens.validatedUsage({ output_tokens: -1 }) === null, "negative usage must be rejected");
 }));
 
-it("maps PostToolUseFailure details into a post observation", () => {
-  const payload = observe.buildPayload({
-    hook_event_name: "PostToolUseFailure",
-    session_id: "session",
-    tool_name: "Bash",
-    tool_input: { command: "false" },
-    error: "exit status 1",
-    is_interrupt: true,
-    duration_ms: 42,
-    cwd: "/project",
-  });
-  const output = JSON.parse(payload.tool_output);
-  assert(payload.hook_phase === "post", "failure event must use post phase");
-  assert(output.error === "exit status 1", "failure error was lost");
-  assert(output.is_interrupt === true && output.duration_ms === 42,
-    "failure metadata was lost");
-});
-
 // @lat: [[live-subagent-count-tests#Live Subagent Count Tests#Claude Terminal Payloads]]
 it("builds Claude terminal observations for the hook endpoint", () => {
   for (const hookEvent of ["Stop", "StopFailure", "SessionEnd"]) {

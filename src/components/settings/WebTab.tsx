@@ -135,8 +135,7 @@ function WebTab() {
       <div className="settings-prose">
         <p>
           See your usage in a browser on another device. Read-only — a browser
-          cannot change anything, and never sees Settings, Sessions, Learning,
-          or Memory.
+          cannot change anything, and never sees Settings or Sessions.
         </p>
         <p>
           <strong>A paired browser sees everything the widget shows</strong>,

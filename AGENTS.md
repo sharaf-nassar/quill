@@ -1,7 +1,7 @@
 # Quill — repo guide for agents
 
 Local-first Tauri + React 19 desktop companion for Claude Code, Codex, Pi,
-and MiniMax: usage/limits tracking, session search, learning, and agent
+and MiniMax: usage/limits tracking, session search, and agent
 tools. Rust backend in `src-tauri/`, React frontend in `src/`, Python MCP
 server in `src-tauri/claude-integration/mcp/`.
 

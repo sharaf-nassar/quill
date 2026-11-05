@@ -204,7 +204,7 @@ function validateOutput() {
       throw new Error(`Unexpected widget dimensions for ${file}: ${dimensions.join("x")}`);
     }
   }
-  for (const file of ["sessions.png", "learning.png", "memory.png", "settings.png", "brevity.png"]) {
+  for (const file of ["sessions.png", "settings.png", "brevity.png"]) {
     const dimensions = pngDimensions(resolve(OUTDIR, file));
     if (dimensions[0] !== 1920 || dimensions[1] !== 1360) {
       throw new Error(`Unexpected Tools dimensions for ${file}: ${dimensions.join("x")}`);
@@ -227,14 +227,6 @@ async function captureTools(client) {
   await evaluate(client, "document.querySelector('.sessions-result-card')?.click()");
   await sleep(500);
   await screenshot(client, "sessions.png");
-
-  await clickText(client, ".manage-rail-item", "Learning");
-  await waitFor(client, "Boolean(document.querySelector('.learning-window'))");
-  await screenshot(client, "learning.png");
-
-  await clickText(client, ".learning-cog-btn", "Memories");
-  await waitFor(client, "document.body.textContent.includes('All Projects (4)')");
-  await screenshot(client, "memory.png");
 
   await clickText(client, ".manage-rail-item", "Settings");
   await waitFor(client, "Boolean(document.querySelector('.settings-window'))");

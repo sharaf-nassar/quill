@@ -110,12 +110,6 @@ An unchanged Search inventory must not perform per-source live analytics registr
 
 `sessions::tests::unchanged_search_sweep_does_not_refresh_analytics_but_recovery_still_runs` invokes the production sweep helper against an already-current Search source. An impossible generation sentinel and empty analytics registry remain untouched, proving the helper never begins live root reconciliation. Whole-root recovery then ingests the missing analytics, independently of Search freshness.
 
-## Learning Digest Ownership
-
-Learning retains source admission through its existing redaction-before-compression operation, returning only the budgeted digest.
-
-`learning::tests::learning_digest_keeps_fetch_and_compaction_under_source_admission` supplies a large synthetic string with a fake secret, checks admission during fetch and release afterward, and verifies the exact existing redact/compress result under the 48 KiB budget. On a single-thread Tokio runtime, a sibling `join!` future must release the blocked digest worker; synchronous construction or `block_in_place` would stall that sibling and fail the bounded channel wait. No truncation-before-redaction or new summary semantics are introduced.
-
 ## Context Ownership And Errors
 
 Context extraction drops raw trees and unrelated source rows under admission, then transfers the explicitly requested wire response to its caller.

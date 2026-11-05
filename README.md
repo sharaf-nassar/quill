@@ -4,7 +4,7 @@
   <img src="src-tauri/icons/quill-original.png" width="128" alt="Quill icon" />
 </p>
 
-A cross-platform desktop companion for Claude Code, Codex, Pi. It combines usage and model analytics, session search, behavioral learning, memory tools, and optional context preservation in a compact always-on-top widget plus a consolidated Tools workspace. Built with Tauri + React.
+A cross-platform desktop companion for Claude Code, Codex, Pi. It combines usage and model analytics, session search, and optional context preservation in a compact always-on-top widget plus a consolidated Tools workspace. Built with Tauri + React.
 
 > Marketing site: <https://sharaf-nassar.github.io/quill/> · Source under [`marketing-site/`](marketing-site/README.md).
 
@@ -16,12 +16,10 @@ A one-line tour. Each item links to its full description in [Features in depth](
 - **[Widget views](#widget-views)** — Usage, Models, and Context swap in one region under a shared 1H/6H/24H/7D range strip; widget graphics use an internal SVG kit, so Quill ships no charting dependency
 - **[Agent visibility](#agent-visibility)** — session rows separate root-turn runtime, retained agent totals, and the models of agents currently observed working
 - **[Multi-account pools](#multi-account-pools)** — connect a local CLI Proxy API instance and LIMITS reports mean pool pressure instead of a single account
-- **[Tools workspace](#tools-workspace)** — one rail-navigated window (⌘M / Ctrl+M) holding Sessions, Learning, and Settings
+- **[Tools workspace](#tools-workspace)** — one rail-navigated window (⌘M / Ctrl+M) holding Sessions, Explore, and Settings
 - **[Session search](#session-search)** — Tantivy-backed full-text search across every Claude Code, Codex, and Pi session, with filters and snippet highlighting
 - **[Token tracking](#token-tracking)** — per-turn input/output/cache counts from Claude Code, Codex, and Pi evidence
 - **[Code stats](#code-stats)** — lines added and removed per session by language, plus tokens per LOC and LOC per hour
-- **[Learning](#learning)** — combines tool use, git history, and recent sessions into reviewable rule candidates with evidence scores
-- **[Memory optimizer](#memory-optimizer)** — suggests merges, updates, and removals for your memory files; every change is diff-reviewed and undoable
 - **[Brevity profile](#brevity-profile)** — a managed instruction block that compresses assistant prose while leaving code, paths, and commands untouched
 - **[Working context preservation](#working-context-preservation)** — routes large transient output into a local searchable store instead of the LLM transcript
 - **[MCP server](#mcp-server)** — hands Claude Code and Codex `search_history`, plus the context tools when preservation is on
@@ -51,24 +49,13 @@ Everything else lives in the rail-navigated Tools workspace opened with
 <table>
   <tr>
     <td align="center"><strong>Session search</strong></td>
-    <td align="center"><strong>Learning</strong></td>
-    <td align="center"><strong>Memories</strong></td>
-  </tr>
-  <tr>
-    <td valign="top"><img src="marketing-site/assets/screenshots/sessions.png" width="300" alt="Quill Sessions search with a parser query, ranked matches, and surrounding transcript context" /></td>
-    <td valign="top"><img src="marketing-site/assets/screenshots/learning.png" width="300" alt="Quill Learning rules with active and discovered states, provider scope, evidence scores, and explicit promotion controls" /></td>
-    <td valign="top"><img src="marketing-site/assets/screenshots/memory.png" width="300" alt="Quill Memories view listing provider-aware memory files across four fictional projects" /></td>
-  </tr>
-</table>
-
-<table>
-  <tr>
     <td align="center"><strong>Integrations</strong></td>
     <td align="center"><strong>Context and brevity</strong></td>
   </tr>
   <tr>
-    <td valign="top"><img src="marketing-site/assets/screenshots/settings.png" width="420" alt="Quill Integrations settings with Claude Code, Codex, and Pi enabled" /></td>
-    <td valign="top"><img src="marketing-site/assets/screenshots/brevity.png" width="420" alt="Quill Context settings with working-context preservation, local savings telemetry, and the Brevity profile" /></td>
+    <td valign="top"><img src="marketing-site/assets/screenshots/sessions.png" width="300" alt="Quill Sessions search with a parser query, ranked matches, and surrounding transcript context" /></td>
+    <td valign="top"><img src="marketing-site/assets/screenshots/settings.png" width="300" alt="Quill Integrations settings with Claude Code, Codex, and Pi enabled" /></td>
+    <td valign="top"><img src="marketing-site/assets/screenshots/brevity.png" width="300" alt="Quill Context settings with working-context preservation, local savings telemetry, and the Brevity profile" /></td>
   </tr>
 </table>
 
@@ -99,7 +86,6 @@ graph TB
         CTX[(Local context store)]
     end
 
-    CLI[Local Claude CLI inference]
     GH[GitHub releases]
     SENTRY[Opt-in scrubbed crash reports]
 
@@ -114,7 +100,6 @@ graph TB
     BE <--> DB
     BE <--> FTS
     BE <--> CTX
-    BE -. learning and memory analysis .-> CLI
     GH -- update metadata --> BE
     BE -. stack frames only .-> SENTRY
 ```
@@ -124,10 +109,6 @@ graph TB
 Quill can run before any provider is enabled. Install whichever local CLIs you
 want it to integrate with: Claude Code, Codex, or Pi. MiniMax live limits use an
 API key instead of a local CLI.
-
-Behavioral learning and memory optimization run through the local Claude Code
-CLI, so those two features require Claude Code to be installed and logged in
-with `claude /login`.
 
 ### For development
 
@@ -245,7 +226,7 @@ Quill's authenticated local server listens on port `19876` by default
   model analytics
 - **Pi** — session lifecycle and usage through its managed extension, with
   transcript indexing for search and model evidence
-- **MiniMax** — plan limits only; it has no transcript or learning integration
+- **MiniMax** — plan limits only; it has no transcript integration
 
 Enabling Claude Code or Codex deploys the required scripts and MCP files under
 `~/.config/quill/`, updates the provider's owned configuration, and writes the
@@ -256,20 +237,6 @@ are explicit and confirmation-gated in **Settings → Integrations**.
 The local server uses a generated bearer secret and endpoint rate limits. It is
 also the ingestion path for token tracking, live session state, context-savings
 telemetry, and observed hooks.
-
-### Using the Learning section
-
-Once observations are being collected:
-
-1. Open Tools with ⌘M / Ctrl+M and select **Learning**.
-2. Click **Analyze** for an on-demand run, or configure periodic analysis under
-   **Settings → Learning**.
-3. Quill combines tool observations, git history, and recent indexed sessions
-   into evidence-backed candidates.
-4. Review candidates under **Discovered**. Analysis never writes a rule file by
-   itself; explicit promotion is the only path to an active `.md` rule.
-5. Use the clock button to dock run history, phase results, inference cost, and
-   live logs beside the rules.
 
 ### Verify
 
@@ -317,7 +284,7 @@ npx tauri dev --config src-tauri/tauri.dev.conf.json
 Omitting the dev configuration from a direct CLI invocation writes to
 production state.
 
-A dev run keeps its own database, context store, learned rules, and app caches
+A dev run keeps its own database, context store, and app caches
 (`~/.config/quill-dev/` and its identity-specific data root). Startup repairs
 current provider integrations—including Pi—for live validation. Set
 `QUILL_DEV_INTEGRATIONS=0` to keep a dev run read-only.
@@ -431,9 +398,9 @@ instance, Quill can read the whole pool instead of one account. Configured from
 One rail-navigated window for everything that is not live monitoring, opened
 from the widget titlebar's settings key or the ⌘M / Ctrl+M accelerator.
 
-- Three sections — **Sessions** (search), **Learning** (rules, memory, runs), and **Settings**
+- Three sections — **Sessions** (search), **Explore** (the multi-metric usage graph), and **Settings**
 - ⌘K / Ctrl+K opens a command palette over the sections plus Back-to-Live and Close-Tools actions
-- **Settings** tabs: General, Integrations, Context, Learning, and Performance
+- **Settings** tabs: General, Integrations, Context, Performance, and Web
 
 ### Session search
 
@@ -454,23 +421,6 @@ from the widget titlebar's settings key or the ⌘M / Ctrl+M accelerator.
 
 - Lines of code added/removed tracked per session, grouped by language
 - Net lines, tokens per LOC, and LOC per hour sit in the Usage view's readout grid, each with its own sparkline
-
-### Learning
-
-- The Tools workspace's **Learning** section shows learned usage rules, observation stats, and analysis history
-- Trigger modes: on-demand, or periodic once enough new observations have accumulated
-- Rule lifecycle tracking (candidate → awaiting review → active, plus rejected, suppressed, superseded, and conflict-flagged states)
-- Domain-grouped candidates with evidence-weighted scores; explicit promotion writes provider-scoped rule files
-- Run history with real-time analysis logs, opened as a docked panel beside the rules
-- Git history integration for cross-source pattern synthesis
-
-### Memory optimizer
-
-- Scans your Claude Code memory files and suggests improvements (merge duplicates, update stale content, remove obsolete entries)
-- Approval-based workflow — review each suggestion with a diff preview before applying
-- Undo any applied change to restore the original file
-- Batched "optimize all" to review and apply suggestions across an entire project
-- Optional **Compress prose** pre-pass — rewrites every eligible memory file in caveman style through the local Claude Code CLI using Sonnet 4.6 before the optimizer runs. Skips instruction files, files over 500 KB, files on the secrets denylist, and files that already have an `.original.md` backup. Validates that headings, code blocks, URLs, file paths, and bullets are preserved; on failure restores the original. Successful rewrites leave a `<file>.original.md` backup next to the compressed file so the change is reversible
 
 ### Brevity profile
 

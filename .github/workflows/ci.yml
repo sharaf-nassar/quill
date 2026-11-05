@@ -1,7 +1,6 @@
 # CI gate for the Rust backend (src-tauri).
 #
-# Feature 005 (Learning System Hardening), FR-021 / SC-008. Finalized in US4
-# task T056: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
+# Runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`
 # (hard gate, warnings deny), and `cargo test`. macOS compiles native AppKit
 # paths and runs runtime backfill regressions on every pull request and main
 # push. Reused via `workflow_call` as a precondition of release.yml so either

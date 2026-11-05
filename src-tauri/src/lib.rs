@@ -1,9 +1,7 @@
 mod appimage_integration;
 mod auth;
 mod brevity;
-mod cc_client;
 mod claude_setup;
-mod compress_prose;
 mod config;
 mod context_category;
 mod context_store;
@@ -11,18 +9,13 @@ mod cpa;
 mod crash_reporting;
 pub mod data_paths;
 mod fetcher;
-mod git_analysis;
 mod indicator;
 mod integrations;
-mod learning;
 mod live_tracker;
-mod memory_optimizer;
 mod model_usage;
 mod models;
 mod pi_session;
 pub mod pi_tracking;
-mod prompt_utils;
-mod redaction;
 mod releases;
 /// Retention policy primitive: the three `settings` keys, their typed
 /// read/write helpers, cutoff derivation, and the monotonic watermark rule.
@@ -40,7 +33,6 @@ mod retention_engine;
 mod retention_fixture;
 /// Shared bounded runner for resumable hourly-rollup backfills.
 mod rollup_backfill;
-mod rule_watcher;
 mod server;
 pub(crate) mod sessions;
 mod storage;
@@ -60,14 +52,14 @@ mod window_chrome;
 use chrono::{DateTime, TimeDelta, Utc};
 use models::{
     ActivitySeriesResponse, CodeStats, CodeStatsHistoryPoint, ContextPreservationStatus,
-    ContextSavingsAnalytics, DataPoint, HookBreakdown, HostBreakdown, LearnedRule, LearningRun,
-    LearningSettings, LlmRuntimeStats, ModelAnalyticsError, ModelAnalyticsErrorCode,
-    ModelAnalyticsUpdatedEvent, ModelBackfillState, ModelBackfillStatus, ModelIdentity, ModelRange,
-    ModelSessionsResponse, ModelUsageOverviewResponse, ProjectBreakdown, ProjectTokens,
-    ProviderErrorKind, ProviderStatus, RuntimeSettings, SessionBreakdown, SessionCodeStats,
-    SessionModelHistoryResponse, SessionRef, SessionStats, SkillBreakdown, SkillProjectBreakdown,
-    StatusIndicatorState, TokenDataPoint, TokenStats, ToolCount, TurnOutcomesResponse, UsageBucket,
-    UsageData, UsageProviderError, UsageSource, WidgetActivityStats,
+    ContextSavingsAnalytics, DataPoint, HookBreakdown, HostBreakdown, LlmRuntimeStats,
+    ModelAnalyticsError, ModelAnalyticsErrorCode, ModelAnalyticsUpdatedEvent, ModelBackfillState,
+    ModelBackfillStatus, ModelIdentity, ModelRange, ModelSessionsResponse,
+    ModelUsageOverviewResponse, ProjectBreakdown, ProjectTokens, ProviderErrorKind, ProviderStatus,
+    RuntimeSettings, SessionBreakdown, SessionCodeStats, SessionModelHistoryResponse, SessionRef,
+    SessionStats, SkillBreakdown, SkillProjectBreakdown, StatusIndicatorState, TokenDataPoint,
+    TokenStats, TurnOutcomesResponse, UsageBucket, UsageData, UsageProviderError, UsageSource,
+    WidgetActivityStats,
 };
 use rand::RngCore;
 use rollup_backfill::{
@@ -82,7 +74,6 @@ use std::sync::{
 };
 use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use storage::{MigrationProgress, StartupMigrationPlan, Storage};
-use subtle::ConstantTimeEq;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{
@@ -94,7 +85,6 @@ use tauri_plugin_window_state::{StateFlags, WindowExt};
 
 static STORAGE: OnceLock<Storage> = OnceLock::new();
 static STARTUP_STATUS: OnceLock<Mutex<StartupStatus>> = OnceLock::new();
-static STARTUP_CLEANUP_DONE: OnceLock<()> = OnceLock::new();
 static USAGE_CACHE: OnceLock<Mutex<Option<UsageCacheEntry>>> = OnceLock::new();
 static USAGE_REFRESH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static USAGE_CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -341,7 +331,6 @@ const TRAY_ID: &str = "main";
 // RuntimeSettings storage keys
 const LIVE_USAGE_ENABLED_KEY: &str = "live_usage.enabled";
 const LIVE_USAGE_INTERVAL_KEY: &str = "live_usage.interval_seconds";
-const RULE_WATCHER_ENABLED_KEY: &str = "rule_watcher.enabled";
 const ALWAYS_ON_TOP_KEY: &str = "always_on_top";
 // Crash reporting is opt-in, so its key changed with the default. The
 // abandoned `crash_reporting.enabled` row is never read again: saving any
@@ -2169,19 +2158,6 @@ fn quit_during_startup() {
     std::process::exit(0);
 }
 
-fn cleanup_interrupted_learning_runs(storage: &Storage) {
-    if STARTUP_CLEANUP_DONE.set(()).is_err() {
-        log::warn!("Skipping duplicate interrupted learning run cleanup");
-        return;
-    }
-
-    match storage.cleanup_interrupted_runs() {
-        Ok(0) => {}
-        Ok(count) => log::info!("Cleaned up {count} interrupted learning run(s)"),
-        Err(error) => log::warn!("Failed to clean up interrupted runs: {error}"),
-    }
-}
-
 fn load_http_auth_secret() -> String {
     match auth::load_or_create_secret() {
         Ok(secret) => secret,
@@ -3898,75 +3874,6 @@ async fn set_brevity_enabled(
     run_blocking(move || integrations::set_brevity_enabled(&app_handle, enabled))
 }
 
-// --- Learning IPC commands ---
-
-fn normalize_learning_trigger_mode(trigger_mode: &str) -> &'static str {
-    match trigger_mode {
-        "periodic" => "periodic",
-        _ => "on-demand",
-    }
-}
-
-#[tauri::command]
-async fn get_learning_settings() -> Result<LearningSettings, String> {
-    let storage = get_storage()?;
-    let enabled = storage
-        .get_setting("learning.enabled")?
-        .is_some_and(|v| v == "true");
-    let raw_trigger_mode = storage
-        .get_setting("learning.trigger_mode")?
-        .unwrap_or_else(|| "on-demand".to_string());
-    let trigger_mode = normalize_learning_trigger_mode(&raw_trigger_mode).to_string();
-    if raw_trigger_mode != trigger_mode {
-        storage.set_setting("learning.trigger_mode", &trigger_mode)?;
-    }
-    if enabled && trigger_mode == "on-demand" {
-        storage.set_setting("learning.enabled", "false")?;
-    }
-    let periodic_minutes: i64 = storage
-        .get_setting("learning.periodic_minutes")?
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(180);
-    let min_observations: i64 = storage
-        .get_setting("learning.min_observations")?
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(50);
-    let min_confidence: f64 = storage
-        .get_setting("learning.min_confidence")?
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.95);
-
-    Ok(LearningSettings {
-        enabled: enabled && trigger_mode == "periodic",
-        trigger_mode,
-        periodic_minutes,
-        min_observations,
-        min_confidence,
-    })
-}
-
-#[tauri::command]
-async fn set_learning_settings(settings: LearningSettings) -> Result<(), String> {
-    let storage = get_storage()?;
-    let trigger_mode = normalize_learning_trigger_mode(&settings.trigger_mode);
-    let enabled = settings.enabled && trigger_mode == "periodic";
-    storage.set_setting("learning.enabled", if enabled { "true" } else { "false" })?;
-    storage.set_setting("learning.trigger_mode", trigger_mode)?;
-    storage.set_setting(
-        "learning.periodic_minutes",
-        &settings.periodic_minutes.to_string(),
-    )?;
-    storage.set_setting(
-        "learning.min_observations",
-        &settings.min_observations.to_string(),
-    )?;
-    storage.set_setting(
-        "learning.min_confidence",
-        &settings.min_confidence.to_string(),
-    )?;
-    Ok(())
-}
-
 // --- Runtime feature toggle commands ---
 
 fn read_bool_setting(storage: &Storage, key: &str, default: bool) -> bool {
@@ -4107,11 +4014,6 @@ fn load_runtime_settings(storage: &Storage) -> RuntimeSettings {
             defaults.live_usage_enabled,
         ),
         live_usage_interval_seconds: live_interval,
-        rule_watcher_enabled: read_bool_setting(
-            storage,
-            RULE_WATCHER_ENABLED_KEY,
-            defaults.rule_watcher_enabled,
-        ),
         always_on_top: read_bool_setting(storage, ALWAYS_ON_TOP_KEY, defaults.always_on_top),
         crash_reporting_enabled: read_bool_setting(
             storage,
@@ -4133,10 +4035,6 @@ fn persist_runtime_settings(storage: &Storage, settings: &RuntimeSettings) -> Re
             bool_setting_value(settings.live_usage_enabled),
         ),
         (LIVE_USAGE_INTERVAL_KEY, live_interval.as_str()),
-        (
-            RULE_WATCHER_ENABLED_KEY,
-            bool_setting_value(settings.rule_watcher_enabled),
-        ),
         (
             ALWAYS_ON_TOP_KEY,
             bool_setting_value(settings.always_on_top),
@@ -5495,220 +5393,6 @@ fn get_cpa_connection_status()
     integrations::manager::get_cpa_connection_status()
 }
 
-// --- Learning IPC authorization (feature 005 US2 T034 — H-4 / FR-011) ---
-//
-// See specs/005-learning-system-hardening/contracts/ipc-and-feedback.md
-// ("Authorization model") and research.md R-3 Decision 3. State-changing
-// learning IPCs are gated by an ephemeral per-process capability token plus a
-// calling-window-label assertion; read-only learning commands stay open.
-
-/// Windows allowed to obtain the capability token and invoke state-changing
-/// learning commands. The learning UI runs embedded in the consolidated
-/// `manage` workspace window (see `src/windows/ManageWindowView.tsx`); the
-/// former standalone `learning` window was retired.
-const LEARNING_WINDOW_ALLOWLIST: &[&str] = &["manage"];
-
-/// Ephemeral, per-process capability token for state-changing learning IPC.
-///
-/// Generated once at startup from `OsRng` (same source as the HTTP auth
-/// secret in [`auth`]) and held only in Tauri managed state — never persisted
-/// to disk, never logged. A fresh value every launch means a leaked token
-/// cannot outlive the process.
-struct LearningCapability {
-    token: String,
-}
-
-impl LearningCapability {
-    fn generate() -> Self {
-        let mut bytes = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
-        Self {
-            token: hex_encode(bytes),
-        }
-    }
-}
-
-/// Assert the calling window is allowed to perform learning mutations.
-fn assert_learning_window(window: &tauri::WebviewWindow) -> Result<(), String> {
-    if LEARNING_WINDOW_ALLOWLIST.contains(&window.label()) {
-        Ok(())
-    } else {
-        Err(
-            "Unauthorized: learning mutations are restricted to the manage workspace window"
-                .to_string(),
-        )
-    }
-}
-
-/// Single reusable guard for every STATE-CHANGING learning command.
-///
-/// Verifies (1) the caller presents the current per-process capability token,
-/// compared in constant time via the `subtle` crate (same primitive as
-/// `server::check_auth`), and (2) the invoking `WebviewWindow` label is in
-/// [`LEARNING_WINDOW_ALLOWLIST`]. Both must hold or the command must return
-/// `Err` BEFORE touching storage.
-///
-/// EXTENSION POINT (US3): the future feedback/governance commands
-/// `approve_rule`, `reject_rule`, `suppress_rule`, and the token-path of
-/// `submit_rule_feedback` (`feedback="bad"`) MUST call this same guard before
-/// any storage mutation. Read-only commands (`get_learned_rules`,
-/// `read_rule_content`, `get_learning_runs`, …) MUST NOT call it.
-fn guard_learning_mutation(
-    app: &tauri::AppHandle,
-    window: &tauri::WebviewWindow,
-    token: &str,
-) -> Result<(), String> {
-    assert_learning_window(window)?;
-    let capability = app.state::<LearningCapability>();
-    let presented = token.as_bytes();
-    let expected = capability.token.as_bytes();
-    let matches: bool = presented.ct_eq(expected).into();
-    if matches {
-        Ok(())
-    } else {
-        Err("Unauthorized: invalid learning capability token".to_string())
-    }
-}
-
-/// Hand the ephemeral capability token to the learning window only.
-///
-/// Label-gated: any other window (or a page navigated away from the learning
-/// view) receives `Err` and never sees the token. The learning frontend calls
-/// this once on mount and threads the value into every mutating `invoke`.
-#[tauri::command]
-async fn get_learning_capability(
-    window: tauri::WebviewWindow,
-    app: tauri::AppHandle,
-) -> Result<String, String> {
-    assert_learning_window(&window)?;
-    Ok(app.state::<LearningCapability>().token.clone())
-}
-
-#[tauri::command]
-async fn get_learned_rules(
-    provider: Option<integrations::IntegrationProvider>,
-) -> Result<Vec<LearnedRule>, String> {
-    let storage = get_storage()?;
-    run_blocking(move || storage.get_learned_rules(provider))
-}
-
-#[tauri::command]
-async fn delete_learned_rule(
-    name: String,
-    token: String,
-    window: tauri::WebviewWindow,
-    app: tauri::AppHandle,
-) -> Result<(), String> {
-    guard_learning_mutation(&app, &window, &token)?;
-    let storage = get_storage()?;
-    run_blocking(move || storage.delete_learned_rule(&name))?;
-    let _ = app.emit("learning-updated", ());
-    Ok(())
-}
-
-#[tauri::command]
-async fn promote_learned_rule(
-    name: String,
-    token: String,
-    window: tauri::WebviewWindow,
-    app: tauri::AppHandle,
-) -> Result<(), String> {
-    guard_learning_mutation(&app, &window, &token)?;
-    let storage = get_storage()?;
-    run_blocking(move || storage.promote_learned_rule(&name))?;
-    let _ = app.emit("learning-updated", ());
-    Ok(())
-}
-
-/// Upsert operator feedback for a rule (feature 005 US3 T046 — see
-/// contracts/ipc-and-feedback.md / research.md R-5). All three values are
-/// authorized via the T034 guard: `bad` writes a durable tombstone and
-/// changes active state, while `accept`/`reject` carry the same trust level
-/// as promote/delete per the contract. `note` is maintainer-only local
-/// metadata and is never fed into any inference input.
-#[tauri::command]
-async fn submit_rule_feedback(
-    name: String,
-    feedback: String,
-    note: Option<String>,
-    token: String,
-    window: tauri::WebviewWindow,
-    app: tauri::AppHandle,
-) -> Result<(), String> {
-    guard_learning_mutation(&app, &window, &token)?;
-    if !crate::learning::is_safe_rule_name(&name) {
-        return Err(format!(
-            "Invalid rule name: {}",
-            &name[..name.len().min(50)]
-        ));
-    }
-    if !matches!(feedback.as_str(), "accept" | "reject" | "bad") {
-        return Err(format!(
-            "Invalid feedback '{feedback}' — expected accept|reject|bad"
-        ));
-    }
-    let storage = get_storage()?;
-    run_blocking(move || storage.submit_rule_feedback(&name, &feedback, note.as_deref()))?;
-    let _ = app.emit("learning-updated", ());
-    Ok(())
-}
-
-#[tauri::command]
-async fn get_learning_runs(
-    limit: i32,
-    provider: Option<integrations::IntegrationProvider>,
-) -> Result<Vec<LearningRun>, String> {
-    let storage = get_storage()?;
-    run_blocking(move || storage.get_learning_runs(limit as i64, provider))
-}
-
-#[tauri::command]
-async fn trigger_analysis(
-    provider: Option<integrations::IntegrationProvider>,
-    app: tauri::AppHandle,
-) -> Result<(), String> {
-    let storage = get_storage()?;
-    tauri::async_runtime::spawn(async move {
-        let _ = learning::spawn_analysis(storage, "on-demand", provider, &app, false).await;
-        let _ = app.emit("learning-updated", ());
-    });
-    Ok(())
-}
-
-#[tauri::command]
-async fn get_observation_count(
-    provider: Option<integrations::IntegrationProvider>,
-) -> Result<i64, String> {
-    let storage = get_storage()?;
-    run_blocking(move || storage.get_observation_count(provider))
-}
-
-#[tauri::command]
-async fn get_unanalyzed_observation_count(
-    provider: Option<integrations::IntegrationProvider>,
-) -> Result<i64, String> {
-    let storage = get_storage()?;
-    run_blocking(move || storage.get_unanalyzed_observation_count(provider))
-}
-
-#[tauri::command]
-async fn get_top_tools(
-    limit: i32,
-    days: i32,
-    provider: Option<integrations::IntegrationProvider>,
-) -> Result<Vec<ToolCount>, String> {
-    let storage = get_storage()?;
-    run_blocking(move || storage.get_top_tools(limit as i64, days as i64, provider))
-}
-
-#[tauri::command]
-async fn get_observation_sparkline(
-    provider: Option<integrations::IntegrationProvider>,
-) -> Result<Vec<i64>, String> {
-    let storage = get_storage()?;
-    run_blocking(move || storage.get_observation_sparkline(provider))
-}
-
 // --- Code change stats commands ---
 
 #[tauri::command]
@@ -5738,211 +5422,6 @@ async fn get_llm_runtime_stats(
 ) -> Result<LlmRuntimeStats, String> {
     let storage = get_storage()?;
     run_blocking(move || storage.get_llm_runtime_stats(&range, scope.as_deref()))
-}
-
-#[tauri::command]
-async fn read_rule_content(file_path: String) -> Result<String, String> {
-    std::fs::read_to_string(&file_path).map_err(|e| format!("Failed to read rule file: {e}"))
-}
-
-// --- Memory optimizer commands ---
-
-#[tauri::command]
-async fn get_memory_files(
-    project_path: String,
-    provider: Option<integrations::IntegrationProvider>,
-) -> Result<Vec<crate::models::MemoryFile>, String> {
-    let storage = get_storage()?;
-    run_blocking(move || memory_optimizer::scan_memory_files(storage, &project_path, provider))
-}
-
-#[tauri::command]
-async fn trigger_memory_optimization(
-    project_path: String,
-    provider: Option<integrations::IntegrationProvider>,
-    compress_prose: Option<bool>,
-    app: tauri::AppHandle,
-) -> Result<i64, String> {
-    let storage = get_storage()?;
-    // Create the run record synchronously so we can return the real run_id
-    let provider_scope = match provider {
-        Some(provider) => vec![provider],
-        None => vec![
-            integrations::IntegrationProvider::Claude,
-            integrations::IntegrationProvider::Codex,
-        ],
-    };
-    let run_id = storage.create_optimization_run(&project_path, "manual", &provider_scope)?;
-    let project = project_path.clone();
-    let compress = compress_prose.unwrap_or(false);
-    tauri::async_runtime::spawn(async move {
-        if compress {
-            match memory_optimizer::run_prose_compression(storage, &project, provider, &app).await {
-                Ok(count) => log::info!(
-                    "Prose compression completed for run {run_id}: {count} files rewritten"
-                ),
-                Err(e) => log::error!("Prose compression failed: {e}"),
-            }
-        }
-        match memory_optimizer::run_optimization_with_run(storage, &project, run_id, provider, &app)
-            .await
-        {
-            Ok(_) => log::info!("Memory optimization completed: run {run_id}"),
-            Err(e) => log::error!("Memory optimization failed: {e}"),
-        }
-    });
-    Ok(run_id)
-}
-
-#[tauri::command]
-async fn get_optimization_suggestions(
-    project_path: String,
-    provider: Option<integrations::IntegrationProvider>,
-    status_filter: Option<String>,
-    limit: Option<i64>,
-    offset: Option<i64>,
-) -> Result<Vec<crate::models::OptimizationSuggestion>, String> {
-    let storage = get_storage()?;
-    let limit = limit.unwrap_or(200);
-    let offset = offset.unwrap_or(0);
-    run_blocking(move || {
-        let suggestions = storage.get_optimization_suggestions(
-            &project_path,
-            provider,
-            status_filter.as_deref(),
-            limit,
-            offset,
-        )?;
-        Ok(suggestions
-            .into_iter()
-            .filter(memory_optimizer::should_surface_suggestion)
-            .collect())
-    })
-}
-
-#[tauri::command]
-async fn approve_suggestion(suggestion_id: i64, app: tauri::AppHandle) -> Result<(), String> {
-    let storage = get_storage()?;
-    run_blocking(move || memory_optimizer::execute_suggestion(storage, suggestion_id, &app))
-}
-
-#[tauri::command]
-async fn deny_suggestion(suggestion_id: i64) -> Result<(), String> {
-    let storage = get_storage()?;
-    run_blocking(move || storage.update_suggestion_status(suggestion_id, "denied", None))
-}
-
-#[tauri::command]
-async fn undeny_suggestion(suggestion_id: i64) -> Result<(), String> {
-    let storage = get_storage()?;
-    run_blocking(move || storage.update_suggestion_status(suggestion_id, "pending", None))
-}
-
-#[tauri::command]
-async fn undo_suggestion(suggestion_id: i64, app: tauri::AppHandle) -> Result<(), String> {
-    let storage = get_storage()?;
-    run_blocking(move || memory_optimizer::undo_suggestion(storage, suggestion_id, &app))
-}
-
-#[tauri::command]
-async fn approve_suggestion_group(group_id: String, app: tauri::AppHandle) -> Result<(), String> {
-    let storage = get_storage()?;
-    run_blocking(move || memory_optimizer::execute_suggestion_group(storage, &group_id, &app))
-}
-
-#[tauri::command]
-async fn deny_suggestion_group(group_id: String) -> Result<(), String> {
-    let storage = get_storage()?;
-    run_blocking(move || memory_optimizer::deny_suggestion_group(storage, &group_id))
-}
-
-#[tauri::command]
-async fn get_optimization_runs(
-    project_path: String,
-    provider: Option<integrations::IntegrationProvider>,
-    limit: i32,
-) -> Result<Vec<crate::models::OptimizationRun>, String> {
-    let storage = get_storage()?;
-    run_blocking(move || storage.get_optimization_runs(&project_path, provider, limit as i64))
-}
-
-#[tauri::command]
-async fn get_known_projects(
-    provider: Option<integrations::IntegrationProvider>,
-) -> Result<Vec<crate::models::KnownProject>, String> {
-    let storage = get_storage()?;
-    run_blocking(move || memory_optimizer::get_known_projects(storage, provider))
-}
-
-#[tauri::command]
-async fn add_custom_project(path: String) -> Result<(), String> {
-    let storage = get_storage()?;
-    run_blocking(move || {
-        let current = storage.get_setting("memory_optimizer.custom_projects")?;
-        let mut paths: Vec<String> = current
-            .and_then(|j| serde_json::from_str(&j).ok())
-            .unwrap_or_default();
-        if !paths.contains(&path) {
-            paths.push(path);
-        }
-        let json = serde_json::to_string(&paths).map_err(|e| format!("JSON error: {e}"))?;
-        storage.set_setting("memory_optimizer.custom_projects", &json)
-    })
-}
-
-#[tauri::command]
-async fn delete_memory_file(project_path: String, file_path: String) -> Result<(), String> {
-    run_blocking(move || {
-        let mem_dir = memory_optimizer::memory_dir(&project_path);
-        let target = std::path::PathBuf::from(&file_path);
-        // Path containment check
-        let canonical_dir = mem_dir.canonicalize().unwrap_or_else(|_| mem_dir.clone());
-        let canonical_target = target.canonicalize().unwrap_or_else(|_| target.clone());
-        if !canonical_target.starts_with(&canonical_dir) {
-            return Err("Cannot delete files outside memory directory".to_string());
-        }
-        if target.exists() {
-            std::fs::remove_file(&target)
-                .map_err(|e| format!("Failed to delete {}: {e}", target.display()))?;
-        }
-        Ok(())
-    })
-}
-
-#[tauri::command]
-async fn delete_project_memories(project_path: String) -> Result<i64, String> {
-    run_blocking(move || {
-        let mem_dir = memory_optimizer::memory_dir(&project_path);
-        if !mem_dir.exists() {
-            return Ok(0);
-        }
-        let mut count = 0i64;
-        let entries =
-            std::fs::read_dir(&mem_dir).map_err(|e| format!("Failed to read memory dir: {e}"))?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
-                std::fs::remove_file(&path)
-                    .map_err(|e| format!("Failed to delete {}: {e}", path.display()))?;
-                count += 1;
-            }
-        }
-        Ok(count)
-    })
-}
-
-#[tauri::command]
-async fn remove_custom_project(path: String) -> Result<(), String> {
-    let storage = get_storage()?;
-    run_blocking(move || {
-        let current = storage.get_setting("memory_optimizer.custom_projects")?;
-        let mut paths: Vec<String> = current
-            .and_then(|j| serde_json::from_str(&j).ok())
-            .unwrap_or_default();
-        paths.retain(|p| p != &path);
-        let json = serde_json::to_string(&paths).map_err(|e| format!("JSON error: {e}"))?;
-        storage.set_setting("memory_optimizer.custom_projects", &json)
-    })
 }
 
 #[tauri::command]
@@ -6095,17 +5574,8 @@ fn finish_setup(app: &tauri::AppHandle, storage: &'static Storage) -> tauri::Res
         CRASH_REPORTING_OPT_IN_KEY,
         RuntimeSettings::default().crash_reporting_enabled,
     ));
-    // Clean up any runs left in "running" state from a previous crash.
-    // This must stay after the single-instance plugin setup so a
-    // duplicate launch cannot mark the primary's active runs interrupted.
-    cleanup_interrupted_learning_runs(storage);
     let secret = load_http_auth_secret();
 
-    // Feature 005 US2 T034 (H-4 / FR-011): mint the ephemeral
-    // per-process learning capability token before any window or the
-    // HTTP server starts, so a state-changing learning IPC can never
-    // race ahead of an initialized token.
-    app.manage(LearningCapability::generate());
     let model_usage_runner_state = Arc::new(RetainedSourceRunnerState::new());
     app.manage(Arc::clone(&model_usage_runner_state));
     // The live tracker must be managed before the transcript watcher
@@ -6205,57 +5675,8 @@ fn finish_setup(app: &tauri::AppHandle, storage: &'static Storage) -> tauri::Res
                 {
                     log::error!("Periodic token cleanup error: {e}");
                 }
-                if let Err(e) = tokio::task::block_in_place(|| storage.cleanup_old_observations()) {
-                    log::error!("Periodic observation cleanup error: {e}");
-                }
             }
         });
-
-        // Learning periodic analysis timer -- polls every minute, runs when interval elapsed
-        let periodic_handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let mut last_run = std::time::Instant::now();
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-
-                let enabled = storage
-                    .get_setting("learning.enabled")
-                    .ok()
-                    .flatten()
-                    .is_some_and(|v| v == "true");
-                let trigger_mode = storage
-                    .get_setting("learning.trigger_mode")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-
-                if !enabled || normalize_learning_trigger_mode(&trigger_mode) != "periodic" {
-                    continue;
-                }
-
-                let interval_mins: u64 = storage
-                    .get_setting("learning.periodic_minutes")
-                    .ok()
-                    .flatten()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(180);
-
-                if last_run.elapsed() >= std::time::Duration::from_secs(interval_mins * 60) {
-                    last_run = std::time::Instant::now();
-                    if let Err(e) =
-                        learning::spawn_analysis(storage, "periodic", None, &periodic_handle, false)
-                            .await
-                    {
-                        log::error!("Periodic learning analysis error: {e}");
-                    }
-                }
-            }
-        });
-    }
-
-    // Rule filesystem watcher for real-time reconciliation
-    if let Some(storage) = STORAGE.get() {
-        rule_watcher::start(app.clone(), storage);
     }
 
     // startup_refresh is merged into the tray summary spawn below
@@ -6654,35 +6075,6 @@ pub fn run() {
             set_retention_policy,
             preview_retention,
             run_retention_maintenance,
-            get_learning_settings,
-            set_learning_settings,
-            get_learning_capability,
-            get_learned_rules,
-            delete_learned_rule,
-            promote_learned_rule,
-            submit_rule_feedback,
-            get_learning_runs,
-            trigger_analysis,
-            get_observation_count,
-            get_unanalyzed_observation_count,
-            get_top_tools,
-            get_observation_sparkline,
-            read_rule_content,
-            get_memory_files,
-            trigger_memory_optimization,
-            get_optimization_suggestions,
-            approve_suggestion,
-            deny_suggestion,
-            undeny_suggestion,
-            undo_suggestion,
-            approve_suggestion_group,
-            deny_suggestion_group,
-            get_optimization_runs,
-            get_known_projects,
-            add_custom_project,
-            remove_custom_project,
-            delete_memory_file,
-            delete_project_memories,
             get_code_stats,
             get_code_stats_history,
             get_batch_session_code_stats,

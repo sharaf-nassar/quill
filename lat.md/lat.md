@@ -3,8 +3,8 @@ This directory defines the high-level concepts, business logic, and architecture
 - [[architecture]] — Tech stack, multi-window design, module map, communication layers
 - [[frontend]] — React components, custom hooks, state management, types, styling
 - [[backend]] — Rust modules, database schema, HTTP API, IPC commands, events
-- [[features]] — Live usage, analytics, learning, session search, and memory optimizer
-- [[data-flow]] — Token reporting, learning analysis, session indexing, and memory optimization
+- [[features]] — Live usage, analytics, session search, and working-context preservation
+- [[data-flow]] — Token reporting, hook telemetry, and session indexing
 - [[infrastructure]] — CI/CD pipeline, release process, build config, code quality, scripts
 - [[runtime-rollup-tests]] — Runtime finalization, replacement, and ingest-budget test specs
 - [[model-rollup-tests]] — Model backfill resume, authority, handoff, and maintenance test specs
@@ -24,7 +24,7 @@ This directory defines the high-level concepts, business logic, and architecture
 - [[crash-reporting-tests]] — Rust crash payload privacy and release identity test specs
 - [[codex-lifecycle-tests]] — Codex hook-discovery authentication isolation test specs
 - [[appimage-integration-tests]] — Version-aware AppImage refresh test specs
-- [[provider-cli-tests]]: AppImage host-command environment and sandbox replay test specs
+- [[provider-cli-tests]]: AppImage host-command environment test specs
 - [[window-chrome-tests]] — Cross-platform resize policy and macOS configuration test specs
 - [[pi-provider-plumbing-tests]] — Pi provider persistence, breakdown, hook, and root test specs
 - [[pi-integrations-ui-tests]] — Pi setup, consent, provider-count, and Limits omission test specs

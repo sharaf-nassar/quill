@@ -21,10 +21,9 @@ use tauri::Emitter;
 
 use crate::integrations::IntegrationProvider;
 use crate::models::{
-    ContextSavingsEventPayload, ContextSavingsEventsBatchPayload, LearnedRulePayload,
-    LearningRunPayload, ObservationPayload, ObservedHookObservation, PiLineage,
-    PiProtocolV2ErrorCode, PiProtocolV2Outcome, PiProtocolV2Response, SessionMessagePayload,
-    SessionMessagesPayload, SessionNotifyPayload, TokenReportPayload,
+    ContextSavingsEventPayload, ContextSavingsEventsBatchPayload, ObservedHookObservation,
+    PiLineage, PiProtocolV2ErrorCode, PiProtocolV2Outcome, PiProtocolV2Response,
+    SessionMessagePayload, SessionMessagesPayload, SessionNotifyPayload, TokenReportPayload,
 };
 use crate::sessions;
 use crate::storage::Storage;
@@ -43,7 +42,6 @@ pub(crate) const MAX_CWD_LEN: usize = 4096;
 // identifier.
 const MAX_SESSION_ID_LEN: usize = 128;
 const MAX_TOKEN_VALUE: i64 = 100_000_000;
-const MAX_TOOL_DATA_LEN: usize = 2048;
 
 const MAX_OBS_REQUESTS: usize = 500;
 const MAX_CONTEXT_SAVINGS_REQUESTS: usize = 500;
@@ -215,13 +213,7 @@ pub async fn start_server(
     let app = Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/tokens", post(report_tokens))
-        .route("/api/v1/learning/observations", post(post_observation))
-        .route("/api/v1/learning/observations", get(get_observations))
         .route("/api/v1/hooks/observed", post(post_hook_observed))
-        .route("/api/v1/learning/status", get(get_learning_status))
-        .route("/api/v1/learning/runs", post(post_learning_run))
-        .route("/api/v1/learning/runs", get(get_learning_runs))
-        .route("/api/v1/learning/rules", post(post_learned_rule))
         .route(
             "/api/v1/context-savings/events",
             post(post_context_savings_events),
@@ -322,7 +314,7 @@ async fn report_tokens(
     }
 }
 
-// --- Learning endpoints ---
+// --- Rate limiting ---
 
 fn check_rate_limit_with_max(rate_limiter: &Mutex<VecDeque<Instant>>, max: usize) -> bool {
     check_rate_limit_with_cost(rate_limiter, max, 1)
@@ -744,18 +736,10 @@ async fn post_pi_track(
         .into_response()
 }
 
-fn store_observation_in_background(storage: &'static Storage, payload: ObservationPayload) {
-    let _task = tokio::task::spawn_blocking(move || {
-        if let Err(err) = storage.store_observation(&payload) {
-            log::error!("Failed to store observation: {err}");
-        }
-    });
-}
-
 // Feature 009: persist a provider hook observation on a background blocking
 // task and emit `hooks-observed-updated` on success so the frontend
 // `useHookBreakdown` hook refreshes. Mirrors the spawn-then-emit shape
-// used by `learning-updated` / `context-savings-updated`. Failures
+// used by `context-savings-updated`. Failures
 // additionally emit `hooks-ingestion-error` with the error string so the
 // UI (or an operator log scraper) can surface silent ingestion drops —
 // without this signal a misconfigured DB or broken migration would
@@ -1388,76 +1372,11 @@ fn declared_remote_session_event_kinds(
     Ok(kinds)
 }
 
-async fn post_observation(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Json(mut payload): Json<ObservationPayload>,
-) -> impl IntoResponse {
-    if !check_auth(&headers, &state.secret) {
-        return (StatusCode::UNAUTHORIZED, "Unauthorized".to_string());
-    }
-    if !check_rate_limit_with_max(&state.obs_rate_limiter, MAX_OBS_REQUESTS) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            "Rate limit exceeded".to_string(),
-        );
-    }
-    if payload.session_id.is_empty() || payload.session_id.len() > MAX_STRING_LEN {
-        return (StatusCode::BAD_REQUEST, "Invalid session_id".to_string());
-    }
-    if payload.tool_name.is_empty() || payload.tool_name.len() > MAX_STRING_LEN {
-        return (StatusCode::BAD_REQUEST, "Invalid tool_name".to_string());
-    }
-    if payload.hook_phase != "pre" && payload.hook_phase != "post" {
-        return (
-            StatusCode::BAD_REQUEST,
-            "hook_phase must be 'pre' or 'post'".to_string(),
-        );
-    }
-    if payload
-        .tool_input
-        .as_ref()
-        .is_some_and(|s| s.len() > MAX_TOOL_DATA_LEN)
-    {
-        return (StatusCode::BAD_REQUEST, "tool_input too long".to_string());
-    }
-    if payload
-        .tool_output
-        .as_ref()
-        .is_some_and(|s| s.len() > MAX_TOOL_DATA_LEN)
-    {
-        return (StatusCode::BAD_REQUEST, "tool_output too long".to_string());
-    }
-    if payload.cwd.as_ref().is_some_and(|c| c.len() > MAX_CWD_LEN) {
-        return (StatusCode::BAD_REQUEST, "cwd too long".to_string());
-    }
-
-    // Redact secrets/PII at capture (R-1 / C-1): redact the free-text string
-    // fields BEFORE spawning the background store so no plaintext secret is
-    // ever persisted. This is a bounded transform (lengths already clamped to
-    // MAX_TOOL_DATA_LEN/MAX_CWD_LEN above) and stays on the synchronous path
-    // only up to this point — the 202 ACCEPTED is still returned immediately
-    // after, preserving the hook fast-ack contract. Non-sensitive fields
-    // (provider, session_id, hook_phase, tool_name) are left untouched.
-    if let Some(tool_input) = payload.tool_input.as_deref() {
-        payload.tool_input = Some(crate::redaction::redact(tool_input));
-    }
-    if let Some(tool_output) = payload.tool_output.as_deref() {
-        payload.tool_output = Some(crate::redaction::redact(tool_output));
-    }
-    if let Some(cwd) = payload.cwd.as_deref() {
-        payload.cwd = Some(crate::redaction::redact(cwd));
-    }
-
-    store_observation_in_background(state.storage, payload);
-    (StatusCode::ACCEPTED, "queued".to_string())
-}
-
 // Feature 009: ingest provider hook fires from the deployed Codex observer.
 // Validates the shared event set, length-caps strings, fast-acks 202
 // ACCEPTED, and persists on a background blocking task. The handler's
-// response shape mirrors `post_observation` so the script's fast-ack
-// contract is preserved. Audit-only: live session and agent state comes
+// response shape fast-acks so the script's fast-ack contract is
+// preserved. Audit-only: live session and agent state comes
 // from the transcript scanner, never from these fires.
 // See specs/009-hooks-breakdown-tab/contracts/hooks-observed-endpoint.md.
 // @lat: [[backend#HTTP API Server#Endpoints]]
@@ -1596,195 +1515,6 @@ fn is_supported_observed_hook_provider(provider: IntegrationProvider) -> bool {
 fn is_supported_observed_hook_event(provider: IntegrationProvider, event: &str) -> bool {
     crate::integrations::codex::is_supported_hook_event(event)
         || (provider == IntegrationProvider::Claude && event == "StopFailure")
-}
-
-async fn get_observations(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> impl IntoResponse {
-    if !check_auth(&headers, &state.secret) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "Unauthorized"})),
-        );
-    }
-
-    let limit: i64 = params
-        .get("limit")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(100)
-        .min(500);
-
-    let provider = match params.get("provider") {
-        Some(value) => match value.parse::<IntegrationProvider>() {
-            Ok(provider) => Some(provider),
-            Err(_) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "Invalid provider"})),
-                );
-            }
-        },
-        None => None,
-    };
-
-    match state.storage.get_recent_observations(limit, provider) {
-        Ok(observations) => (StatusCode::OK, Json(serde_json::json!(observations))),
-        Err(e) => {
-            log::error!("Failed to get observations: {e}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "Internal server error"})),
-            )
-        }
-    }
-}
-
-async fn get_learning_status(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if !check_auth(&headers, &state.secret) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "Unauthorized"})),
-        );
-    }
-
-    match state.storage.get_learning_status() {
-        Ok(status) => (StatusCode::OK, Json(serde_json::json!(status))),
-        Err(e) => {
-            log::error!("Failed to get learning status: {e}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "Internal server error"})),
-            )
-        }
-    }
-}
-
-async fn post_learning_run(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Json(payload): Json<LearningRunPayload>,
-) -> impl IntoResponse {
-    if !check_auth(&headers, &state.secret) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "Unauthorized"})),
-        );
-    }
-    if payload.trigger_mode.is_empty() || payload.trigger_mode.len() > MAX_STRING_LEN {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"error": "Invalid trigger_mode"})),
-        );
-    }
-
-    match state.storage.store_learning_run(&payload) {
-        Ok(id) => {
-            let _ = state.app_handle.emit("learning-updated", ());
-            (StatusCode::OK, Json(serde_json::json!({"id": id})))
-        }
-        Err(e) => {
-            log::error!("Failed to store learning run: {e}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "Internal server error"})),
-            )
-        }
-    }
-}
-
-async fn get_learning_runs(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
-) -> impl IntoResponse {
-    if !check_auth(&headers, &state.secret) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "Unauthorized"})),
-        );
-    }
-
-    let limit: i64 = params
-        .get("limit")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(20)
-        .min(100);
-
-    let provider = match params.get("provider") {
-        Some(value) => match value.parse::<IntegrationProvider>() {
-            Ok(provider) => Some(provider),
-            Err(_) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "Invalid provider"})),
-                );
-            }
-        },
-        None => None,
-    };
-
-    match state.storage.get_learning_runs(limit, provider) {
-        Ok(runs) => (StatusCode::OK, Json(serde_json::json!(runs))),
-        Err(e) => {
-            log::error!("Failed to get learning runs: {e}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": "Internal server error"})),
-            )
-        }
-    }
-}
-
-async fn post_learned_rule(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Json(payload): Json<LearnedRulePayload>,
-) -> impl IntoResponse {
-    if !check_auth(&headers, &state.secret) {
-        return (StatusCode::UNAUTHORIZED, "Unauthorized".to_string());
-    }
-    if payload.name.is_empty() || payload.name.len() > MAX_STRING_LEN {
-        return (StatusCode::BAD_REQUEST, "Invalid name".to_string());
-    }
-    if payload.file_path.is_empty() || payload.file_path.len() > MAX_CWD_LEN {
-        return (StatusCode::BAD_REQUEST, "Invalid file_path".to_string());
-    }
-
-    // Feature 005 US2 T034 (H-4 / FR-011, contracts/ipc-and-feedback.md
-    // "Authorization model"): the HTTP ingest path is CLAMPED to
-    // `lifecycle='candidate'` and is structurally incapable of producing
-    // `awaiting_review` or `active`. This is enforced by construction, not by
-    // a runtime branch:
-    //   1. `LearnedRulePayload` carries NO `lifecycle`/`state` field, so a
-    //      remote caller cannot request an elevated lifecycle.
-    //   2. `Storage::store_learned_rule` is the SOLE sink reached here; it
-    //      hardcodes `'candidate'` on INSERT and its `ON CONFLICT` clause
-    //      never assigns `awaiting_review`/`active` (promotion to those states
-    //      is reachable ONLY via the authorized `promote_learned_rule` IPC).
-    // This handler must keep calling `store_learned_rule` and nothing that can
-    // promote/approve; do not add a lifecycle/state parameter to the payload.
-    // Feature 006 Follow-up B: `store_learned_rule` now returns a
-    // `pending_changed` signal consumed only by the `write_rule_files` US2
-    // path. This clamped HTTP ingest only ever writes `lifecycle='candidate'`
-    // (never `awaiting_review`), so the signal is irrelevant here — discard.
-    match state.storage.store_learned_rule(&payload) {
-        Ok(_pending_changed) => {
-            let _ = state.app_handle.emit("learning-updated", ());
-            (StatusCode::OK, "ok".to_string())
-        }
-        Err(e) => {
-            log::error!("Failed to store learned rule: {e}");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Internal server error".to_string(),
-            )
-        }
-    }
 }
 
 // --- Context savings telemetry endpoints ---
@@ -3124,7 +2854,6 @@ mod observed_subagent_tests {
             std::env::set_var("QUILL_DEMO_MODE", "1");
             std::env::set_var("QUILL_DATA_DIR", temp.path());
             std::env::set_var("QUILL_PI_SESSIONS_DIR", &pi);
-            std::env::set_var("QUILL_RULES_DIR", temp.path().join("rules"));
         }
         let transcript = pi.join("--work-quill--/named.jsonl");
         std::fs::write(
@@ -3267,7 +2996,6 @@ mod observed_subagent_tests {
             std::env::remove_var("QUILL_DEMO_MODE");
             std::env::remove_var("QUILL_DATA_DIR");
             std::env::remove_var("QUILL_PI_SESSIONS_DIR");
-            std::env::remove_var("QUILL_RULES_DIR");
         }
     }
 
@@ -3282,7 +3010,6 @@ mod observed_subagent_tests {
             std::env::set_var("QUILL_DEMO_MODE", "1");
             std::env::set_var("QUILL_DATA_DIR", temp.path());
             std::env::set_var("QUILL_PI_SESSIONS_DIR", &pi);
-            std::env::set_var("QUILL_RULES_DIR", temp.path().join("rules"));
         }
         let transcript = pi.join("--work-quill--/tools.jsonl");
         std::fs::write(
@@ -3340,7 +3067,6 @@ mod observed_subagent_tests {
             std::env::remove_var("QUILL_DEMO_MODE");
             std::env::remove_var("QUILL_DATA_DIR");
             std::env::remove_var("QUILL_PI_SESSIONS_DIR");
-            std::env::remove_var("QUILL_RULES_DIR");
         }
     }
 

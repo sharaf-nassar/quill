@@ -582,7 +582,7 @@ keeps the viewport only as a ceiling, and sits as a bordered panel centred in
 the page — the single place a Quill surface is a panel rather than a plane.
 Below the cap, phone viewports stay edge-to-edge and full-height.
 
-**The stated exception.** The Manage workspace (Sessions, Learning, Settings),
+**The stated exception.** The Manage workspace (Sessions, Settings),
 the settings surfaces, and the release-notes window still render in
 their pre-existing roomier density on the Graphite Stack — cards, borders, and
 the older 11px/9px type ladder. That is a migration state, not a second
