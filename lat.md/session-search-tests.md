@@ -56,4 +56,24 @@ Result context resolves a Pi hit or a Claude sub-agent chain to its exact retain
 
 ## Compact AI Results
 
-Compact search responses return snippet and identity fields — including the nullable `session_name` — without full content, stopping before the serialized response exceeds 32 KiB.
+Compact search returns snippets and identity fields, including nullable `session_name`, within 32 KiB. Absolute Pi project paths remain exact so returned hits can be used as filters.
+
+`sessions::tests::compact_search_results_omit_content_and_obey_byte_budget` pins both bounds.
+
+## Pi Project Facets And Checkpoints
+
+Pi indexes the session header's absolute cwd as one project facet so hits and facet counts agree on the literal path.
+
+The exact cwd filter distinguishes same-named directories; the previous basename filter can still select both. `sessions::tests::absolute_project_filter_distinguishes_same_named_directories` pins the facet counts and both filters.
+
+An outdated retained Pi search checkpoint triggers one replacement without touching pushed documents or invalidating other providers. `sessions::tests::startup_scan_indexes_persisted_pi_without_notify` pins the refresh and subsequent skip with unchanged transcript bytes. The Search checkpoint is independent of the SQLite analytics checkpoint.
+
+A Pi Search rejection from before the current Pi index version is retried even when the transcript is unchanged, so parser changes such as `custom_message` normalization can recover previously rejected sources. A successful replacement clears the rejection. A stable permanent failure records a rejection at the current version and is skipped on subsequent sweeps until the path, fingerprint, rejection policy, or Pi index version changes. Other providers keep their existing rejection checks. `transcript_analytics::tests::rejected_versions_preserve_success_and_rearm_on_change` covers unchanged rejection across reopen, preservation of the last successful Search checkpoint, and recovery after a source change.
+
+## Pi Code Change Attempts
+
+Assistant proposals from errored, aborted, or token-limited responses do not become actions or search metadata.
+
+`sessions::tests::tool_call_waits_classify_by_name_and_unexecuted_pi_calls_are_output` pins their exclusion while retaining the model output event.
+
+A Pi write or edit contributes modified files and input-derived line counts only when its last matching result succeeds. Failed and missing results leave searchable attempts with zero lines, no modified file, and a separate category so raw and retained SQLite code statistics exclude them while general tool counts include them. `sessions::tests::pi_tool_result_evidence_is_bounded_and_last_write_wins` pins result correlation and both kinds of attempts; `server::observed_subagent_tests::pi_notify_persists_tool_actions_with_line_counts_and_skill_reads` exercises successful line counts through the SQLite reader.

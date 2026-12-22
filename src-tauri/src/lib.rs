@@ -3745,6 +3745,45 @@ async fn get_context_savings_analytics(
 }
 
 #[tauri::command]
+async fn get_context_store_stats() -> Result<serde_json::Value, String> {
+    run_blocking(|| {
+        let path = server::context_store_path();
+        if !path.try_exists().map_err(|error| error.to_string())? {
+            return Ok(
+                serde_json::json!({"sources":0,"chunks":0,"indexedBytes":0,"executions":0,"fetchCacheEntries":0}),
+            );
+        }
+        let stats = context_store::stats_store(&path)?;
+        Ok(serde_json::json!({
+            "sources": stats["sources"], "chunks": stats["chunks"],
+            "indexedBytes": stats["indexed_bytes"], "executions": stats["executions"],
+            "fetchCacheEntries": stats["fetch_cache_entries"],
+        }))
+    })
+}
+
+#[tauri::command]
+async fn purge_context_store(confirm: bool, source_ref: String) -> Result<(), String> {
+    if !confirm {
+        return Err("Confirm deletion of working context first.".into());
+    }
+    // A malformed source reference must never broaden a single-source deletion.
+    let source_id = match source_ref.as_str() {
+        "all" => None,
+        reference => Some(
+            reference
+                .strip_prefix("source:")
+                .and_then(|id| id.parse::<i64>().ok())
+                .filter(|id| *id > 0 && reference == format!("source:{id}"))
+                .ok_or_else(|| "Enter a valid source reference, such as source:42.".to_string())?,
+        ),
+    };
+    run_blocking(move || {
+        context_store::purge_store(&server::context_store_path(), source_id).map(|_| ())
+    })
+}
+
+#[tauri::command]
 async fn get_context_preservation_status() -> Result<ContextPreservationStatus, String> {
     let storage = get_storage()?;
     integrations::get_context_preservation_status(storage)
@@ -3758,7 +3797,9 @@ async fn set_context_preservation_enabled(
     let status = {
         let app_handle = app.clone();
         run_blocking(move || integrations::set_context_preservation_enabled(&app_handle, enabled))
-    }?;
+    };
+    server::sync_context_listener(&app).await?;
+    let status = status?;
 
     clear_usage_cache().await;
     if let Err(error) = refresh_usage_cache(Some(&app), false).await {
@@ -3784,6 +3825,7 @@ async fn set_activity_tracking_enabled(
     let features =
         run_blocking(move || integrations::set_activity_tracking_enabled(&app_handle, enabled))?;
     live_tracker.set_activity_tracking_enabled(enabled);
+    server::sync_context_listener(&app).await?;
     let _ = app.emit("hooks-observed-updated", ());
     Ok(features)
 }
@@ -3794,7 +3836,10 @@ async fn set_context_telemetry_enabled(
     app: tauri::AppHandle,
 ) -> Result<models::IntegrationFeatures, String> {
     let app_handle = app.clone();
-    run_blocking(move || integrations::set_context_telemetry_enabled(&app_handle, enabled))
+    let features =
+        run_blocking(move || integrations::set_context_telemetry_enabled(&app_handle, enabled))?;
+    server::sync_context_listener(&app).await?;
+    Ok(features)
 }
 
 #[tauri::command]
@@ -3809,6 +3854,7 @@ async fn rescan_integrations(app: tauri::AppHandle) -> Result<Vec<ProviderStatus
         let app_handle = app.clone();
         run_blocking(move || integrations::force_rescan(&app_handle))
     }?;
+    server::sync_context_listener(&app).await?;
 
     // A successful rescan can flip a provider from N/A to detected (or
     // vice-versa). The usage cache is keyed on the enabled-provider set, so
@@ -3834,6 +3880,9 @@ async fn confirm_enable_provider(
         run_blocking(move || integrations::confirm_enable_with_key(&app_handle, provider, api_key))
     }?;
     live_tracker.set_provider_enabled(provider, true);
+    if provider == integrations::IntegrationProvider::Pi {
+        server::sync_context_listener(&app).await?;
+    }
     let _ = app.emit("hooks-observed-updated", ());
 
     clear_usage_cache().await;
@@ -3855,6 +3904,9 @@ async fn confirm_disable_provider(
         run_blocking(move || integrations::confirm_disable(&app_handle, provider))
     }?;
     live_tracker.set_provider_enabled(provider, false);
+    if provider == integrations::IntegrationProvider::Pi {
+        server::sync_context_listener(&app).await?;
+    }
     let _ = app.emit("hooks-observed-updated", ());
 
     clear_usage_cache().await;
@@ -3871,7 +3923,9 @@ async fn set_brevity_enabled(
     app: tauri::AppHandle,
 ) -> Result<models::IntegrationFeatures, String> {
     let app_handle = app.clone();
-    run_blocking(move || integrations::set_brevity_enabled(&app_handle, enabled))
+    let features = run_blocking(move || integrations::set_brevity_enabled(&app_handle, enabled))?;
+    server::sync_context_listener(&app).await?;
+    Ok(features)
 }
 
 // --- Runtime feature toggle commands ---
@@ -5931,6 +5985,9 @@ fn finish_setup(app: &tauri::AppHandle, storage: &'static Storage) -> tauri::Res
                     log::error!("Integration startup refresh failed: {e}");
                 }
             }
+            if let Err(error) = server::sync_context_listener(&tray_handle).await {
+                log::error!("Context listener after startup repair: {error}");
+            }
         });
     }
 
@@ -6046,6 +6103,8 @@ pub fn run() {
             get_project_tokens,
             get_context_savings_analytics,
             get_context_preservation_status,
+            get_context_store_stats,
+            purge_context_store,
             set_context_preservation_enabled,
             get_integration_features,
             set_activity_tracking_enabled,

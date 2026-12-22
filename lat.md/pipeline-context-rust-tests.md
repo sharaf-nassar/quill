@@ -16,7 +16,7 @@ One deadline covers process exit and stdout/stderr drain, so inherited descendan
 
 Cancellation uses the same Unix process-group guard. Windows has no process-group primitive in this implementation, so `kill_on_drop` covers the direct child while inherited descendant pipes stop being drained at the deadline.
 
-Large or JSON-expensive output returns bounded previews and an indexed `source:N` reference without changing the small-output field names.
+With indexing enabled, a stream above its 8 KiB preview limit, combined output above 12 KiB, or a truncated capture triggers indexing. Successful indexing returns a `source:N` reference. Previews end on UTF-8 boundaries and preserve the small-output field names.
 
 ## Indexed-output persistence failure
 
@@ -26,10 +26,12 @@ Command completion never becomes an ambiguous HTTP failure that could invite an 
 
 ## Fetch-cache persistence failure
 
-A failed cache write returns the successfully indexed source and an explicit `cacheError`, not an ambiguous failure after indexing commits.
+A failed cache write returns the successfully indexed source and an explicit `cacheError`, not an ambiguous failure after indexing commits. The successful indexing still qualifies for telemetry.
 
 `context_store::tests::fetch_cache_failure_preserves_indexed_source_response` injects a real SQLite cache-insert failure and verifies HTTP 200, the usable source reference, retained chunk content, and absent cache row without network access.
 
 ## Transactional purge
 
 Source and full-store purges delete fetch-cache references before sources and commit all related deletes atomically. Any delete failure rolls the transaction back so the prior source, chunks, and cache references remain usable.
+
+The HTTP handlers and Settings IPC can use the same [[src-tauri/src/context_store.rs#stats_store]] and [[src-tauri/src/context_store.rs#purge_store]] operations regardless of listener state.

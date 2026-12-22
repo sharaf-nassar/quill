@@ -7,24 +7,26 @@ token and model usage, and gives Pi agents Quill's history and working-context
 tools through Pi's extension API. Pi remains absent from LIMITS because Quill
 has no supported Pi rate-limit source.
 
-Pi sessions that were already active before this upgrade stay dark in Live until
-Pi restarts and loads the new extension. Ephemeral Pi sessions now appear as
-persistent Sessions rows with an EPHEMERAL badge. Quill stores Pi's per-message
-cost data, but does not display it yet.
+Run `/reload` in open Pi sessions after upgrading. History search works even
+with context preservation off. Enabling it adds four context tools. Inspect
+store usage and confirm deletions in Settings → Context. Sessions started
+without persistence do not send lifecycle evidence.
 
 Enabling Pi installs the executable managed file `quill.ts` at
 `~/.pi/agent/extensions/quill.ts`, or
 `$PI_CODING_AGENT_DIR/extensions/quill.ts` when configured. Quill repairs and
-self-updates that file. Disabling Pi removes it while preserving every other Pi
-file.
+self-updates that file and a marked section of `AGENTS.md` in the Pi config
+directory. Disabling Pi removes the extension and its managed
+instruction block while preserving unrelated files and indexed history.
 
-Settings → Integrations reports the extension's connection, protocol, and
-offline-spool health. Failed tracking waits in a bounded private spool and
-replays after Quill becomes available.
+The update removes obsolete Pi routing markers, the retired extension log
+and old spool settings. It clears paths and request details from earlier Pi
+routing denials while keeping their counts. Quill leaves spool files alone.
 
-Downgrade note: older Quill builds that do not understand provider `pi` drop
-its saved enablement entry. If you downgrade and later return to a current
-build, re-enable Pi.
+Schema 54 rechecks retained Pi transcripts in the background. It accounts
+for cache warming and corrects verified copies of inherited usage without
+deleting fork history. Earlier builds that support only schema 53 or below
+cannot open the upgraded database.
 
 **Session continuity removed**
 

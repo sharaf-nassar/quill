@@ -7,6 +7,12 @@
 //! share the schema below, use WAL, wait up to 30 seconds for the other
 //! writer, and replace a source plus its chunks in one transaction.
 
+use crate::{
+    context_category::{PRESERVATION, RETRIEVAL, derive_category},
+    integrations::{IntegrationProvider, load_integration_features},
+    models::ContextSavingsEventPayload,
+    storage::Storage,
+};
 use axum::{
     Json, Router,
     body::Body,
@@ -28,6 +34,7 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
+use tauri::Emitter;
 use tokio::{io::AsyncReadExt, net::TcpListener, process::Command, task::JoinHandle};
 
 pub(crate) const MAX_HTTP_REQUEST_BYTES: usize = 5 * 1024 * 1024 + 64 * 1024;
@@ -36,6 +43,7 @@ const MAX_INDEX_BYTES: usize = 5 * 1024 * 1024;
 const MAX_FETCH_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 const MAX_INLINE_OUTPUT_BYTES: usize = 16 * 1024;
+const MAX_UNINDEXED_OUTPUT_BYTES: usize = 12 * 1024;
 const CHUNK_TARGET_BYTES: usize = 8192;
 const CHUNK_OVERLAP_LINES: usize = 4;
 
@@ -47,11 +55,20 @@ pub(crate) struct ContextServerConfig {
     pub secret: String,
     pub allowed_roots: Vec<PathBuf>,
     pub execute_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub telemetry_storage: Option<&'static Storage>,
+    pub telemetry_app: Option<tauri::AppHandle>,
 }
 
 pub(crate) struct ContextServerHandle {
     pub addr: std::net::SocketAddr,
     task: JoinHandle<()>,
+}
+
+impl ContextServerHandle {
+    pub(crate) async fn stop(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
 }
 
 impl Drop for ContextServerHandle {
@@ -66,6 +83,8 @@ struct ContextState {
     secret: String,
     allowed_roots: Vec<PathBuf>,
     execute_enabled: Arc<dyn Fn() -> bool + Send + Sync>,
+    telemetry_storage: Option<&'static Storage>,
+    telemetry_app: Option<tauri::AppHandle>,
 }
 
 pub(crate) async fn spawn_context_server(
@@ -93,6 +112,8 @@ pub(crate) async fn spawn_context_server(
         secret: config.secret,
         allowed_roots: config.allowed_roots,
         execute_enabled: config.execute_enabled,
+        telemetry_storage: config.telemetry_storage,
+        telemetry_app: config.telemetry_app,
     });
     let app = context_router(state);
     let task = tokio::spawn(async move {
@@ -140,6 +161,10 @@ fn authorized(headers: &HeaderMap, secret: &str) -> bool {
 fn bounded_json(status: StatusCode, value: Value) -> Response<Body> {
     let body =
         serde_json::to_vec(&value).unwrap_or_else(|_| b"{\"error\":\"encode failed\"}".to_vec());
+    bounded_json_bytes(status, body)
+}
+
+fn bounded_json_bytes(status: StatusCode, body: Vec<u8>) -> Response<Body> {
     let (status, body) = if body.len() <= MAX_HTTP_RESPONSE_BYTES {
         (status, body)
     } else {
@@ -153,6 +178,114 @@ fn bounded_json(status: StatusCode, value: Value) -> Response<Body> {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body))
         .unwrap()
+}
+
+struct ContextMeasurement {
+    event_type: &'static str,
+    source: &'static str,
+    decision: &'static str,
+    input_bytes: Option<i64>,
+    indexed_bytes: Option<i64>,
+    source_ref: Option<String>,
+}
+
+fn pi_telemetry_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    (values.next().is_none()
+        && !value.is_empty()
+        && value.len() <= crate::server::MAX_STRING_LEN
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+    .then_some(value)
+}
+
+fn measured_json(
+    state: &ContextState,
+    headers: &HeaderMap,
+    value: &Value,
+    measurement: ContextMeasurement,
+) -> Response<Body> {
+    let body = match serde_json::to_vec(value) {
+        Ok(body) => body,
+        Err(error) => return internal(error),
+    };
+    if body.len() <= MAX_HTTP_RESPONSE_BYTES
+        && value.get("error").is_none()
+        && let Some(storage) = state.telemetry_storage
+        && let Some(session_id) = pi_telemetry_header(headers, "x-quill-pi-session")
+        && let Some(hostname) = pi_telemetry_header(headers, "x-quill-pi-host")
+            .and_then(crate::live_tracker::normalize_observed_hostname)
+    {
+        let returned_bytes = body.len() as i64;
+        let session_id = session_id.to_owned();
+        let timestamp = now();
+        let app = state.telemetry_app.clone();
+        // Neither the response nor request content leaves this handler for telemetry.
+        tokio::task::spawn_blocking(move || {
+            match load_integration_features(storage) {
+                Ok(features) if features.context_telemetry => {}
+                Ok(_) => return,
+                Err(error) => {
+                    log::warn!("Could not read context telemetry setting: {error}");
+                    return;
+                }
+            }
+            let category = derive_category(measurement.event_type, measurement.decision);
+            let input_bytes = measurement.input_bytes.filter(|&bytes| bytes >= 0);
+            let indexed = measurement.indexed_bytes.unwrap_or_default();
+            let tokens = |bytes: i64| bytes / 4 + i64::from(bytes % 4 != 0);
+            let saved_baseline = match category {
+                PRESERVATION => indexed.min(input_bytes.unwrap_or(indexed)),
+                RETRIEVAL if measurement.decision == "chunk" => input_bytes.unwrap_or_default(),
+                _ => 0,
+            };
+            let event = ContextSavingsEventPayload {
+                event_id: format!("ctx_{:032x}", rand::random::<u128>()),
+                schema_version: 1,
+                provider: IntegrationProvider::Pi,
+                session_id: Some(session_id),
+                hostname,
+                cwd: None,
+                timestamp,
+                event_type: measurement.event_type.into(),
+                source: measurement.source.into(),
+                decision: measurement.decision.into(),
+                category: Some(category.into()),
+                reason: None,
+                delivered: true,
+                indexed_bytes: measurement.indexed_bytes,
+                returned_bytes: Some(returned_bytes),
+                input_bytes,
+                tokens_indexed_est: Some(tokens(indexed)),
+                tokens_returned_est: Some(tokens(returned_bytes)),
+                tokens_saved_est: Some(tokens((saved_baseline - returned_bytes).max(0))),
+                tokens_preserved_est: Some(tokens(indexed)),
+                estimate_method: Some("ceil_bytes_div_4".into()),
+                estimate_confidence: Some(1.0),
+                source_ref: measurement.source_ref,
+                metadata_json: None,
+            };
+            match storage.store_context_savings_events(&[event]) {
+                Ok(result) if result.inserted > 0 => {
+                    if let Some(app) = app {
+                        let _ = app.emit("context-savings-updated", ());
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => log::warn!("Could not store Pi context savings: {error}"),
+            }
+        });
+    }
+    bounded_json_bytes(StatusCode::OK, body)
+}
+
+fn indexed_bytes(value: &Value) -> Option<i64> {
+    if value["chunk_count"].as_u64()? == 0 {
+        return None;
+    }
+    value["content_bytes"].as_i64()
 }
 
 fn unauthorized() -> Response<Body> {
@@ -696,12 +829,12 @@ fn stats_for_connection(conn: &Connection, path: &Path) -> Result<Value, String>
     )
 }
 
-fn stats_store(path: &Path) -> Result<Value, String> {
+pub(crate) fn stats_store(path: &Path) -> Result<Value, String> {
     let conn = open_store(path)?;
     stats_for_connection(&conn, path)
 }
 
-fn purge_store(path: &Path, source_id: Option<i64>) -> Result<Value, String> {
+pub(crate) fn purge_store(path: &Path, source_id: Option<i64>) -> Result<Value, String> {
     let mut conn = open_store(path)?;
     let tx = conn.transaction().map_err(|error| error.to_string())?;
     if let Some(id) = source_id {
@@ -928,11 +1061,29 @@ async fn search_handler(
     if !authorized(&headers, &state.secret) {
         return unauthorized();
     }
+    let source_ref = parse_ref(req.source.as_deref(), "source").map(|id| format!("source:{id}"));
     let db_path = state.db_path.clone();
     match run_blocking(move || search_store(&db_path, &req.query, req.limit, req.source.as_deref()))
         .await
     {
-        Ok(v) => bounded_json(StatusCode::OK, v),
+        Ok(v) => measured_json(
+            &state,
+            &headers,
+            &v,
+            ContextMeasurement {
+                event_type: "mcp.search",
+                source: "quill_search_context",
+                decision: "returned",
+                input_bytes: Some(v["results"].as_array().into_iter().flatten().fold(
+                    0i64,
+                    |total, row| {
+                        total.saturating_add(row["bytes"].as_i64().unwrap_or_default().max(0))
+                    },
+                )),
+                indexed_bytes: None,
+                source_ref,
+            },
+        ),
         Err(e) => internal(e),
     }
 }
@@ -946,7 +1097,23 @@ async fn source_handler(
     }
     let db_path = state.db_path.clone();
     match run_blocking(move || source_store(&db_path, &req)).await {
-        Ok(v) => bounded_json(StatusCode::OK, v),
+        Ok(v) => measured_json(
+            &state,
+            &headers,
+            &v,
+            ContextMeasurement {
+                event_type: "mcp.source_read",
+                source: "quill_get_context_source",
+                decision: if v.get("chunk_ref").is_some() {
+                    "chunk"
+                } else {
+                    "source"
+                },
+                input_bytes: v["bytes"].as_i64().or_else(|| v["content_bytes"].as_i64()),
+                indexed_bytes: None,
+                source_ref: v["source_ref"].as_str().map(str::to_owned),
+            },
+        ),
         Err(e) => internal(e),
     }
 }
@@ -1001,6 +1168,10 @@ async fn fetch_handler(
     if !authorized(&headers, &state.secret) {
         return unauthorized();
     }
+    let url = match crate::fetcher::parse_context_url(&req.url) {
+        Ok(url) => url,
+        Err(error) => return bad_request(error),
+    };
     let max = req.max_bytes.clamp(1024, MAX_FETCH_BYTES);
     if !req.force {
         let db_path = state.db_path.clone();
@@ -1008,7 +1179,7 @@ async fn fetch_handler(
         let cached = run_blocking(move || {
             let conn = open_store(&db_path)?;
             conn.query_row(
-                "SELECT s.id,s.label,s.chunk_count,f.fetched_at
+                "SELECT s.id,s.label,s.chunk_count,f.fetched_at,s.content_bytes
                  FROM fetch_cache f JOIN sources s ON s.id=f.source_id
                  WHERE f.url=?1 AND julianday('now')-julianday(f.fetched_at)<1.0",
                 [&url],
@@ -1018,6 +1189,7 @@ async fn fetch_handler(
                         row.get::<_, String>(1)?,
                         row.get::<_, i64>(2)?,
                         row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
                     ))
                 },
             )
@@ -1026,33 +1198,59 @@ async fn fetch_handler(
         })
         .await;
         match cached {
-            Ok(Some((id, label, chunks, fetched_at))) => {
-                return bounded_json(
-                    StatusCode::OK,
-                    json!({"cached":true,"source_ref":format!("source:{id}"),"label":label,"chunk_count":chunks,"fetched_at":fetched_at}),
+            Ok(Some((id, label, chunks, fetched_at, content_bytes))) => {
+                let source_ref = format!("source:{id}");
+                return measured_json(
+                    &state,
+                    &headers,
+                    &json!({"cached":true,"source_ref":source_ref,"label":label,"chunk_count":chunks,"fetched_at":fetched_at}),
+                    ContextMeasurement {
+                        event_type: "mcp.fetch",
+                        source: "quill_fetch_and_index",
+                        decision: "cache_hit",
+                        input_bytes: Some(content_bytes),
+                        indexed_bytes: None,
+                        source_ref: Some(source_ref),
+                    },
                 );
             }
             Ok(None) => {}
             Err(error) => return internal(error),
         }
     }
-    let fetched = match crate::fetcher::fetch_context_url(&req.url, max).await {
-        Ok(v) => v,
-        Err(e) => return bad_request(e),
+    // Leave the extension's 35-second budget some room for local persistence.
+    let fetched = match tokio::time::timeout(
+        Duration::from_secs(30),
+        crate::fetcher::fetch_context_url(url, max),
+    )
+    .await
+    {
+        Ok(Ok(fetched)) => fetched,
+        Ok(Err(error)) => return bad_request(error),
+        Err(_) => {
+            return bounded_json(
+                StatusCode::GATEWAY_TIMEOUT,
+                json!({"error":"Context fetch timed out before indexing"}),
+            );
+        }
     };
-    index_fetched_context(state, req, fetched).await
+    index_fetched_context(&state, &headers, req, fetched).await
 }
 
 async fn index_fetched_context(
-    state: Arc<ContextState>,
+    state: &ContextState,
+    headers: &HeaderMap,
     req: FetchRequest,
     fetched: crate::fetcher::ContextFetch,
 ) -> Response<Body> {
     let label = req.source.unwrap_or_else(|| req.url.clone());
-    let mut text = String::from_utf8_lossy(&fetched.body).into_owned();
-    if fetched.truncated {
-        text.push_str("\n\n[truncated at Quill fetch cap]")
-    }
+    let input_bytes = fetched.body.len() as i64;
+    let content_type = fetched.content_kind();
+    let text = if fetched.truncated {
+        decode_bounded_utf8(&fetched.body) + "\n\n[truncated at Quill fetch cap]"
+    } else {
+        String::from_utf8_lossy(&fetched.body).into_owned()
+    };
     let response_preview = preview(&text, 3000);
     let db_path = state.db_path.clone();
     let index_label = label.clone();
@@ -1069,7 +1267,7 @@ async fn index_fetched_context(
                 file_path: None,
                 url: Some(&index_url),
                 content: &index_text,
-                content_type: "text",
+                content_type,
                 metadata: index_metadata,
             },
         )
@@ -1095,13 +1293,21 @@ async fn index_fetched_context(
             .map_err(|error| error.to_string())
     })
     .await;
+    let measurement = ContextMeasurement {
+        event_type: "mcp.fetch",
+        source: "quill_fetch_and_index",
+        decision: "indexed",
+        input_bytes: Some(input_bytes),
+        indexed_bytes: indexed_bytes(&indexed),
+        source_ref: indexed["source_ref"].as_str().map(str::to_owned),
+    };
     let mut response = json!({"cached":false,"indexed":indexed,"preview":response_preview});
     if let Err(error) = cache_result {
         response["cacheError"] = json!(format!(
             "Fetch cache persistence failed; indexed content remains available: {error}"
         ));
     }
-    bounded_json(StatusCode::OK, response)
+    measured_json(state, headers, &response, measurement)
 }
 
 fn resolve_cwd(cwd: Option<&str>, roots: &[PathBuf]) -> Result<PathBuf, String> {
@@ -1328,10 +1534,13 @@ async fn execute_handler(
     let timed_out = process_timed_out || drain_timed_out;
     let exit_code = status.and_then(|status| status.code());
     let duration = started.elapsed().as_millis() as i64;
+    let preview_limit = MAX_INLINE_OUTPUT_BYTES / 2;
     let needs_index = req.index_output
         && (stdout_capture.truncated
             || stderr_capture.truncated
-            || stdout_capture.text.len() + stderr_capture.text.len() > 12 * 1024);
+            || stdout_capture.text.len() > preview_limit
+            || stderr_capture.text.len() > preview_limit
+            || stdout_capture.text.len() + stderr_capture.text.len() > MAX_UNINDEXED_OUTPUT_BYTES);
     let (command_text, command_truncated) = inline_output(&req.command, MAX_INLINE_OUTPUT_BYTES);
     let mut output_source = None;
     let mut output_source_error = None;
@@ -1401,12 +1610,29 @@ async fn execute_handler(
     };
 
     let (stdout_text, stdout_preview_truncated) =
-        inline_output(&stdout_capture.text, MAX_INLINE_OUTPUT_BYTES / 2);
+        inline_output(&stdout_capture.text, preview_limit);
     let (stderr_text, stderr_preview_truncated) =
-        inline_output(&stderr_capture.text, MAX_INLINE_OUTPUT_BYTES / 2);
-    bounded_json(
-        StatusCode::OK,
-        json!({"command":command_text,"commandTruncated":command_truncated,"cwd":cwd,"exitCode":exit_code,"timedOut":timed_out,"durationMs":duration,"stdout":stdout_text,"stderr":stderr_text,"stdoutBytes":stdout_bytes,"stderrBytes":stderr_bytes,"stdoutTruncated":stdout_capture_truncated || stdout_preview_truncated,"stderrTruncated":stderr_capture_truncated || stderr_preview_truncated,"outputSource":output_source,"outputSourceError":output_source_error,"recordingError":recording_error}),
+        inline_output(&stderr_capture.text, preview_limit);
+    let measurement = ContextMeasurement {
+        event_type: "mcp.execute",
+        source: "quill_execute",
+        decision: if output_source.is_some() {
+            "indexed"
+        } else {
+            "returned"
+        },
+        input_bytes: Some(stdout_bytes.saturating_add(stderr_bytes) as i64),
+        indexed_bytes: output_source.as_ref().and_then(indexed_bytes),
+        source_ref: output_source
+            .as_ref()
+            .and_then(|value| value["source_ref"].as_str())
+            .map(str::to_owned),
+    };
+    measured_json(
+        &state,
+        &headers,
+        &json!({"command":command_text,"commandTruncated":command_truncated,"cwd":cwd,"exitCode":exit_code,"timedOut":timed_out,"durationMs":duration,"stdout":stdout_text,"stderr":stderr_text,"stdoutBytes":stdout_bytes,"stderrBytes":stderr_bytes,"stdoutTruncated":stdout_capture_truncated || stdout_preview_truncated,"stderrTruncated":stderr_capture_truncated || stderr_preview_truncated,"outputSource":output_source,"outputSourceError":output_source_error,"recordingError":recording_error}),
+        measurement,
     )
 }
 
@@ -1433,6 +1659,8 @@ mod tests {
             secret: "test-secret".into(),
             allowed_roots: vec![work],
             execute_enabled: Arc::new(move || execute_enabled.load(Ordering::Relaxed)),
+            telemetry_storage: None,
+            telemetry_app: None,
         })
         .await
         .unwrap();
@@ -1729,13 +1957,16 @@ mod tests {
             secret: "test".into(),
             allowed_roots: vec![],
             execute_enabled: Arc::new(|| false),
+            telemetry_storage: None,
+            telemetry_app: None,
         });
         let request: FetchRequest = serde_json::from_value(json!({
             "url": "https://example.com/cache-fixture",
         }))
         .unwrap();
         let response = index_fetched_context(
-            state,
+            &state,
+            &HeaderMap::new(),
             request,
             crate::fetcher::ContextFetch {
                 body: b"preserve indexed content".to_vec(),

@@ -42,7 +42,7 @@ test("public docs distinguish MCP tools from the Pi extension subset", () => {
 	);
 	assert.match(
 		contextTools,
-		/Pi registers `quill_index_context`, `quill_fetch_and_index`, `quill_execute`, `quill_search_context`, `quill_get_context_source`, `quill_context_stats`, and `quill_purge_context`, plus `quill_search_history`/,
+		/Pi registers `quill_search_history` in root sessions\. Context preservation adds `quill_execute`, `quill_fetch_and_index`, `quill_search_context`, and `quill_get_context_source`/,
 	);
 	assert.doesNotMatch(
 		contextTools,
@@ -63,7 +63,7 @@ test("release notes disclose the managed executable and downgrade", () => {
 	assert.match(notes, /`quill\.ts` at\s+`~\/\.pi\/agent\/extensions\/quill\.ts`/);
 	assert.match(notes, /`\$PI_CODING_AGENT_DIR\/extensions\/quill\.ts` when configured/);
 	assert.match(notes, /repairs and\s+self-updates that file/);
-	assert.match(notes, /Disabling Pi removes it while preserving every other Pi\s+file/);
-	assert.match(notes, /older Quill builds that do not understand provider `pi` drop\s+its saved enablement entry/);
-	assert.match(notes, /If you downgrade and later return to a current\s+build, re-enable Pi/);
+	assert.match(notes, /Disabling Pi removes the extension and its managed\s+instruction block/);
+	assert.match(notes, /Schema 54 rechecks retained Pi transcripts in the background/);
+	assert.match(notes, /support only schema 53 or below\s+cannot open the upgraded database/);
 });

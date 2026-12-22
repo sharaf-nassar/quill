@@ -47,7 +47,7 @@ const baseStatus = {
 };
 
 // @lat: [[pi-integrations-ui-tests#Pi Integrations UI Tests#Pi card states]]
-test("Pi card exposes detected, enabled, and error states", () => {
+test("Pi card exposes detected, enabled, and error states with separate repair and disable actions", () => {
   assert.deepEqual(
     integrationsModule.integrationToggleState(baseStatus, false),
     { tone: "off", label: "OFF", disabled: false },
@@ -99,6 +99,11 @@ test("Pi card exposes detected, enabled, and error states", () => {
       "settings-toggle--error",
       /Extension is stale/,
     ],
+    [
+      { ...baseStatus, enabled: true, setupState: "error", lastError: "Extension is stale" },
+      "settings-button",
+      /Extension is stale/,
+    ],
   ]) {
     const markup = renderToStaticMarkup(
       createElement(integrationsModule.default, {
@@ -118,20 +123,35 @@ test("Pi card exposes detected, enabled, and error states", () => {
     assert.match(markup, new RegExp(expectedClass));
     assert.match(markup, expectedCopy);
     assert.doesNotMatch(markup, /Quill assets not installed/);
+    if (status.enabled && status.setupState === "error") {
+      assert.match(markup, /aria-label="Retry setup for Pi">Retry setup<\/button>/);
+      assert.match(markup, /aria-label="Disable Pi">Disable<\/button>/);
+      assert.doesNotMatch(markup, /settings-toggle--error/);
+    }
   }
 });
 
 // @lat: [[pi-integrations-ui-tests#Pi Integrations UI Tests#Executable extension consent]]
-test("Pi consent discloses installed files, credentials, repair, and reload", () => {
-  const copy = integrationsModule.providerActionCopy({
-    provider: "pi",
-    nextEnabled: true,
-  }).description;
+test("Pi consent discloses managed files, OAuth fallback, removal, and reload", () => {
+  const { providerActionCopy } = integrationsModule;
+  for (const [kind, label] of [["enable", "Enable Pi"], ["repair", "Repair Pi"]]) {
+    const copy = providerActionCopy({ provider: "pi", kind });
+    assert.equal(copy.confirmLabel, label);
+    assert.match(copy.description, /executable extensions\/quill\.ts and a managed block in AGENTS\.md/);
+    assert.match(copy.description, /~\/\.pi\/agent \(or \$PI_CODING_AGENT_DIR\)/);
+    assert.match(copy.description, /repairs and updates its managed files automatically/);
+    assert.match(copy.description, /local authentication secret to ~\/\.config\/quill\/config\.json/);
+    assert.match(copy.description, /direct Claude or Codex limits check fails.*short-lived OAuth token.*Anthropic or OpenAI/);
+    assert.match(copy.description, /Pi sign-in is not required for setup/);
+    assert.match(copy.description, /\/reload in open Pi sessions/);
+  }
 
-  assert.equal(
-    copy,
-    "Quill will install quill.ts in Pi's extensions directory and write the local server URL, context URL, hostname, and authentication secret to ~/.config/quill/config.json. Quill repairs both files automatically. A running Pi process loads updates after /reload.",
-  );
+  const disable = providerActionCopy({ provider: "pi", kind: "disable" });
+  assert.equal(disable.confirmLabel, "Disable Pi");
+  assert.match(disable.description, /remove its extension, managed AGENTS\.md block/);
+  assert.match(disable.description, /Pi sign-ins, sessions.*indexed Quill history stay intact/);
+  assert.match(disable.description, /\/reload in open Pi sessions to unload/);
+  assert.doesNotMatch(disable.description, /hooks|MCP entries/);
 });
 
 test("Sessions names recovering and configured-child gaps without a new row", () => {
@@ -239,7 +259,7 @@ test("brevity settings explicitly exclude Pi", () => {
     contextPreservation: { enabled: false, hasContextSavingsEvents: false },
     contextPreservationInFlight: false,
     setContextPreservationEnabled: async () => {},
-    hasEnabledProvider: true,
+    statuses: [{ ...baseStatus, enabled: true }],
     loading: false,
   };
   const features = {
@@ -259,6 +279,7 @@ test("brevity settings explicitly exclude Pi", () => {
   );
 
   assert.match(markup, /Pi and MiniMax are excluded/);
+  assert.match(markup, /Enable Claude Code or Codex first/);
 });
 
 // @lat: [[pi-integrations-ui-tests#Pi Integrations UI Tests#Limits omission]]

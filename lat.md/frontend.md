@@ -95,7 +95,7 @@ Shared chrome, dialogs, and disclosures that are not owned by a single window.
 The widget's own chrome lives under `src/components/widget/` and is described in [[lat.md/frontend#Frontend#Main Window Layout#Component Tree]]; everything below is used by two or more surfaces.
 
 - **ReleaseNotesWindow** (`src/windows/ReleaseNotesWindow.tsx`) — Standalone window that fetches published GitHub releases through the [[src-tauri/src/lib.rs#get_release_notes]] command, shows the latest first, and places Previous/Next navigation plus the selectable release URL in a top toolbar below the titlebar. Centers the release tag between the release counter and publish date, renders release bodies as sanitized GitHub-flavored Markdown that fills the scroll area, surfaces loading, empty, and error states with a Retry control, and supports Escape plus Left/Right arrow keyboard navigation. Its only entry point is the About row in the General settings tab — the widget titlebar carries no version affordance.
-- **ConfirmDialog** ([[src/components/ConfirmDialog.tsx]]) — Shared confirmation modal used for destructive provider cleanup and provider installation confirmation, driven from the Integrations settings tab, and for spending a banked limit reset from the widget's Limits band, where a failed spend stays open with its display-safe error beneath the description. Built on the native `<dialog>` element via `showModal()`, so Escape dismissal arrives through the `cancel` event and the scrim is `::backdrop` styling rather than a managed overlay. Its author styles restore `margin: auto` after the global reset so the dialog stays centered in its owning webview.
+- **ConfirmDialog** ([[src/components/ConfirmDialog.tsx]]) — Shared confirmation modal for provider installation, repair and removal, working context deletion, and spending a banked limit reset. Failed purges and reset requests keep the dialog open with the error beneath the description. Built on the native `<dialog>` element via `showModal()`, so Escape dismissal arrives through the `cancel` event and the scrim is `::backdrop` styling rather than a managed overlay. Its author styles restore `margin: auto` after the global reset so the dialog stays centered in its owning webview.
 - **CommandPalette** ([[src/components/CommandPalette.tsx]]) — The Manage workspace's `⌘K` / `Ctrl K` substring-filtered navigator over its three sections plus Back-to-Live and Close-Tools actions.
 - **WindowResizeHandles** ([[src/components/WindowResizeHandles.tsx]]) — Linux/Windows fallback resize border shared by all three routes: eight pointer-only zones hand left-button gestures to `startResizeDragging`. It renders nothing on macOS, where AppKit provides the frame. `widget` uses 5px edges and 12px corners; `roomy` keeps 5px edges and uses 8px corners for Manage and release-notes. See [[architecture#Multi-Window Design#Window Configuration#Resize Border Geometry]].
 - **RetentionBanner** ([[src/components/RetentionBanner.tsx#RetentionBanner]]) — The multi-line retention disclosure, described in [[lat.md/frontend#Frontend#Components#Retention Degradation]]. The widget states the same fact as a condensed one-line variant inside the affected view rather than mounting this banner.
@@ -204,6 +204,14 @@ React Strict Mode cleanup, so stale results cannot replace the latest scope.
 - **FilterBar** — Multi-select filters for provider, project, host, role, date range, and git branch.
 - **ResultCard** — Search hit preview with provider badge, snippet, and per-session code-change pill. Takes the retention cutoff and swaps the line counts for a pruned marker when the hit predates it — see [[frontend#Frontend#Components#Retention Degradation]].
 - **DetailPanel** — Context message display with provider badge, match highlighting, and session-local code-change totals, with the same pruned marker as `ResultCard`.
+
+### Integration and context settings
+
+An enabled provider with a setup error has separate Retry setup and Disable actions. Selecting Retry setup opens the repair confirmation.
+
+[[src/components/settings/IntegrationsTab.tsx#providerActionCopy]] identifies the Pi extension, managed instructions, local connection settings and OAuth fallback. After setup changes, open Pi sessions need `/reload` to pick up the new tools and instructions.
+
+[[src/components/settings/ContextStoreSettings.tsx]] shows store counts even when preservation is off. Deleting one `source:N` and clearing all context have separate confirmations. The dialog keeps the selected scope during the request. Success refreshes the counts. Failure leaves the scope and error visible for retry. See [[backend#Backend#Tauri IPC Commands#Working context store]].
 
 ### Model Rollup Maintenance
 

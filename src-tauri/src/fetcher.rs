@@ -20,18 +20,32 @@ pub(crate) struct ContextFetch {
     pub last_modified: Option<String>,
 }
 
-/// Fetch one public HTTP(S) resource for the loopback context API.
-///
-/// Redirects stay manual so every hop gets the same DNS/private-address
-/// check. The response stream is drained only until the configured cap.
-pub(crate) async fn fetch_context_url(url: &str, max_bytes: usize) -> Result<ContextFetch, String> {
-    let mut current = reqwest::Url::parse(url).map_err(|_| "Invalid URL".to_string())?;
+impl ContextFetch {
+    pub(crate) fn content_kind(&self) -> &'static str {
+        context_content_kind(&self.content_type).unwrap_or("text")
+    }
+}
+
+pub(crate) fn parse_context_url(url: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(url).map_err(|_| "Invalid URL".to_string())?;
+    validate_context_url(&url)?;
+    Ok(url)
+}
+
+/// Fetch one public HTTP(S) resource under the caller's single network deadline.
+/// Each redirect is resolved and pinned independently with proxies disabled.
+pub(crate) async fn fetch_context_url(
+    mut current: reqwest::Url,
+    max_bytes: usize,
+) -> Result<ContextFetch, String> {
     for redirects in 0..=5 {
-        let addresses = validate_public_url(&current).await?;
-        let client = build_context_fetch_client(current.host_str().unwrap(), &addresses)?;
+        let host = validate_context_url(&current)?;
+        let addresses = resolve_public_context_host(&current, host).await?;
+        let client = build_context_fetch_client(host, &addresses)?;
         let mut response = client
             .get(current.clone())
-            .header("User-Agent", "Quill-Context/0.1")
+            .header(reqwest::header::USER_AGENT, "Quill-Context/0.1")
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .send()
             .await
             .map_err(|error| format!("Context fetch failed: {error}"))?;
@@ -50,34 +64,70 @@ pub(crate) async fn fetch_context_url(url: &str, max_bytes: usize) -> Result<Con
             return Err(format!("Context fetch returned {}", response.status()));
         }
         let status = response.status().as_u16();
-        let headers = response.headers().clone();
+        let headers = response.headers();
+        let content_type = match headers.get(reqwest::header::CONTENT_TYPE) {
+            None => "text/plain",
+            Some(value) => value
+                .to_str()
+                .map_err(|_| "Invalid response Content-Type")?,
+        };
+        if context_content_kind(content_type).is_none() {
+            return Err("Context fetch requires a textual response".into());
+        }
+        if headers
+            .get_all(reqwest::header::CONTENT_ENCODING)
+            .iter()
+            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+        {
+            return Err("Context fetch received an unsupported Content-Encoding".into());
+        }
+        let content_type = content_type.to_owned();
+        let etag = header_string(headers, reqwest::header::ETAG);
+        let last_modified = header_string(headers, reqwest::header::LAST_MODIFIED);
         let mut body = Vec::new();
-        let mut observed = 0usize;
+        let mut truncated = false;
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|error| format!("Read context response: {error}"))?
         {
-            observed = observed.saturating_add(chunk.len());
-            if body.len() < max_bytes {
-                body.extend_from_slice(&chunk[..chunk.len().min(max_bytes - body.len())]);
-            }
-            if observed > max_bytes {
+            let remaining = max_bytes - body.len();
+            body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            if chunk.len() > remaining {
+                truncated = true;
                 break;
             }
         }
         return Ok(ContextFetch {
             body,
-            truncated: observed > max_bytes,
+            truncated,
             final_url: current.to_string(),
-            content_type: header_string(&headers, reqwest::header::CONTENT_TYPE)
-                .unwrap_or_else(|| "text/plain".into()),
+            content_type,
             status,
-            etag: header_string(&headers, reqwest::header::ETAG),
-            last_modified: header_string(&headers, reqwest::header::LAST_MODIFIED),
+            etag,
+            last_modified,
         });
     }
     unreachable!()
+}
+
+fn context_content_kind(content_type: &str) -> Option<&'static str> {
+    let media_type = content_type.split(';').next()?.trim().to_ascii_lowercase();
+    let (family, subtype) = media_type.split_once('/')?;
+    match (family, subtype) {
+        (_, "json") => Some("json"),
+        (_, subtype) if subtype.ends_with("+json") => Some("json"),
+        ("text", "html") | ("application", "xhtml+xml") => Some("html"),
+        ("text", "markdown") => Some("markdown"),
+        (_, "xml") => Some("text"),
+        (_, subtype) if subtype.ends_with("+xml") => Some("text"),
+        ("text", subtype) if !subtype.is_empty() => Some("text"),
+        (
+            "application",
+            "javascript" | "x-javascript" | "x-ndjson" | "yaml" | "x-yaml" | "toml",
+        ) => Some("text"),
+        _ => None,
+    }
 }
 
 fn header_string(
@@ -90,21 +140,35 @@ fn header_string(
         .map(str::to_string)
 }
 
-async fn validate_public_url(url: &reqwest::Url) -> Result<Vec<std::net::SocketAddr>, String> {
+fn validate_context_url(url: &reqwest::Url) -> Result<&str, String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err("Only http and https URLs are supported".into());
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("URL credentials are not supported".into());
+    }
     let host = url.host_str().ok_or("URL must include a hostname")?;
-    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+    let name = host.trim_end_matches('.');
+    if name.eq_ignore_ascii_case("localhost") || name.to_ascii_lowercase().ends_with(".localhost") {
         return Err("Refusing to fetch localhost URLs".into());
     }
+    Ok(host)
+}
+
+async fn resolve_public_context_host(
+    url: &reqwest::Url,
+    host: &str,
+) -> Result<Vec<std::net::SocketAddr>, String> {
     let port = url
         .port_or_known_default()
         .ok_or("URL has no usable port")?;
-    let addresses: Vec<_> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|error| format!("Could not resolve URL hostname: {error}"))?
-        .collect();
+    let addresses: Vec<_> = match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(ip) => vec![std::net::SocketAddr::new(ip, port)],
+        Err(_) => tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|error| format!("Could not resolve URL hostname: {error}"))?
+            .collect(),
+    };
     if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
         return Err("Refusing to fetch a non-public URL address".into());
     }
@@ -118,7 +182,6 @@ fn build_context_fetch_client(
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
         .resolve_to_addrs(host, addresses)
         .build()
         .map_err(|error| format!("Build context fetch client: {error}"))
@@ -136,7 +199,7 @@ fn is_public_ip(address: std::net::IpAddr) -> bool {
                 || (a == 192 && b == 0 && c == 0 && !matches!(d, 9 | 10))
                 || ip.is_documentation()
                 || (a == 198 && b & 0xfe == 18)
-                || a >= 240)
+                || a >= 224)
         }
         std::net::IpAddr::V6(ip) => {
             let [a, b, c, _, _, _, _, _] = ip.segments();
@@ -145,20 +208,10 @@ fn is_public_ip(address: std::net::IpAddr) -> bool {
                 || bits == 0x2001_0001_0000_0000_0000_0000_0000_0002
                 || matches!((b, c), (3, _) | (4, 0x112))
                 || (0x20..=0x3f).contains(&b);
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || matches!(ip.segments(), [0, 0, 0, 0, 0, 0xffff, _, _])
-                || matches!(ip.segments(), [0x64, 0xff9b, 1, _, _, _, _, _])
-                || matches!(ip.segments(), [0x100, 0, 0, 0, _, _, _, _])
-                || (a == 0x2001 && b < 0x200 && !global_ietf_assignment)
-                || a == 0x2002
-                || matches!(
-                    ip.segments(),
-                    [0x2001, 0xdb8, ..] | [0x3fff, 0..=0x0fff, ..]
-                )
-                || a == 0x5f00
-                || (a & 0xfe00) == 0xfc00
-                || (a & 0xffc0) == 0xfe80)
+            (0x2000..=0x3fff).contains(&a)
+                && !(a == 0x2001 && b < 0x200 && !global_ietf_assignment
+                    || a == 0x2002
+                    || matches!((a, b), (0x2001, 0xdb8) | (0x3fff, 0..=0x0fff)))
         }
     }
 }

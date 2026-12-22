@@ -58,7 +58,9 @@ The narrow parser extracts each user and assistant message once by entry id with
 
 ## Tool Result Correlation
 
-Pi assistant tool calls populate tool, file, command, and code-change metadata. Matching results attach at 10 KiB, command previews stay at 300 bytes, and result entries never become search documents.
+Pi matches results to calls by `toolCallId`. Result text is capped at 10 KiB and command previews at 300 bytes. Results never become separate search documents.
+
+Only successful edits and writes populate changed lines and modified files. See [[session-search-tests#Session Search Test Specs#Pi Code Change Attempts]] for failed, missing and unexecuted calls.
 
 `sessions::tests::pi_tool_result_evidence_is_bounded_and_last_write_wins` pins last-result-wins `is_error`, object-only details JSON at or below 10 KiB, oversize or malformed details as NULL, image-block counts without bytes, and input-derived code line counts unchanged by `details`.
 

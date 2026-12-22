@@ -9,14 +9,12 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
-  mkdirSync,
   openSync,
   readFileSync,
   readSync,
-  writeFileSync,
 } from "node:fs";
 import { hostname, homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 
 // Keep equal to LOCAL_TIMEOUT_MS in ../codex-integration/scripts/lib.cjs.
 const LOCAL_TIMEOUT_MS = 1500;
@@ -59,17 +57,11 @@ const MAX_PENDING_TOOL_SPANS = 256;
 export const PI_PROTOCOL_V2_CAPABILITY_DIGEST = createHash("sha256")
   .update(PI_PROTOCOL_V2_CAPABILITIES.join("\n"))
   .digest("hex");
-const TAINTED_MAX_PATHS = 256;
 // Keep equal to sessions::COMPACT_SEARCH_MAX_BYTES.
 const HISTORY_RESULT_MAX_BYTES = 32 * 1024;
 const REPORTER_NOTICES = Symbol.for("quill.pi.reporter.notices.v1");
 // Process identity survives extension reload for remote lifecycle ordering.
 const LIFECYCLE_PROCESS = Symbol.for("quill.pi.lifecycle.process");
-const READER_COMMAND_PATTERN =
-  /\b(cat|bat|head|tail|less|more|view|od|xxd|strings|hexdump|sed|awk|grep|rg|ack|jq|yq|xq|xmllint)\b/i;
-const BINARY_URL_EXT_RE =
-  /\.(tar\.gz|tgz|tar\.bz2|tar\.xz|tar|zip|gz|bz2|xz|7z|rar|pdf|png|jpg|jpeg|gif|svg|webp|ico|woff2?|ttf|eot|mp3|mp4|mov|webm|wasm|exe|dmg|deb|rpm|whl)(\?|$)/i;
-
 const objectSchema = (properties, required = []) => ({
   type: "object",
   properties,
@@ -111,33 +103,10 @@ const TOOLS = [
     ),
   },
   {
-    name: "quill_index_context",
-    label: "Index Quill context",
-    description: "Index text or a file in Quill's local context store.",
-    endpoint: "index",
-    withCwd: true,
-    parameters: objectSchema({
-      content: string("Raw text to index; use content or file_path."),
-      file_path: string("File path to index; use content or file_path."),
-      cwd: string("Working directory for file resolution."),
-      source: string("Source label."),
-      content_type: {
-        type: "string",
-        enum: ["auto", "text", "markdown", "json", "code"],
-        default: "auto",
-      },
-      max_bytes: integer(
-        "Maximum input bytes.",
-        1024,
-        5 * 1024 * 1024,
-        5 * 1024 * 1024,
-      ),
-    }),
-  },
-  {
     name: "quill_fetch_and_index",
     label: "Fetch and index Quill context",
-    description: "Fetch a public HTTP(S) URL and index its bounded content.",
+    description:
+      "Index public HTTP(S) text instead of downloading and reading a large file. Use quill_search_context for focused excerpts.",
     endpoint: "fetch",
     timeoutMs: () => FETCH_TIMEOUT_MS,
     parameters: objectSchema(
@@ -215,23 +184,6 @@ const TOOLS = [
       source: string("Source label substring."),
       include_content: boolean("Return bounded chunk content.", false),
       limit: integer("Maximum chunks to list.", 1, 100, 20),
-    }),
-  },
-  {
-    name: "quill_context_stats",
-    label: "Quill context stats",
-    description: "Return compact local context-store statistics.",
-    endpoint: "stats",
-    parameters: objectSchema({}),
-  },
-  {
-    name: "quill_purge_context",
-    label: "Purge Quill context",
-    description: "Purge one source or all local working-context data.",
-    endpoint: "purge",
-    parameters: objectSchema({
-      confirm: boolean("Must be true to purge context data.", false),
-      source_ref: string("Optional source:N ref or id to purge."),
     }),
   },
 ];
@@ -324,9 +276,7 @@ function loadConfig() {
     main: main.origin,
     context: context.origin,
     secret: config.secret,
-    home: root,
     quillRoot,
-    markerRoot: join(root, ".config", "quill", "context", "markers"),
     reporterEnabled: config.pi_reporter?.enabled !== false,
     hostname:
       (typeof config.hostname === "string" && config.hostname.trim()) ||
@@ -335,7 +285,7 @@ function loadConfig() {
   };
 }
 
-function headers(config, includeReporter = false) {
+export function headers(config, includeReporter = false) {
   const value = {
     "Content-Type": "application/json",
     Authorization: `Bearer ${config.secret}`,
@@ -350,6 +300,26 @@ function headers(config, includeReporter = false) {
     "X-Quill-Pi-Build": PI_PROTOCOL_V2_QUILL_BUILD,
     "X-Quill-Pi-Capability": PI_PROTOCOL_V2_CAPABILITY_DIGEST,
   };
+}
+
+function contextTelemetryHeaders(config, ctx) {
+  if (!FEATURES.context_telemetry) return;
+  try {
+    const session = ctx.sessionManager.getSessionId();
+    const host = config.hostname.split(".")[0].toLowerCase();
+    if (
+      typeof session === "string" &&
+      /^[\w.-]+$/.test(session) &&
+      /^[\w.-]+$/.test(host)
+    ) {
+      return { "X-Quill-Pi-Session": session, "X-Quill-Pi-Host": host };
+    }
+  } catch (error) {
+    writeLog(
+      config,
+      new QuillExtensionError("Missing context identity", { cause: error }),
+    );
+  }
 }
 
 function reporterNotice(root, code, message) {
@@ -367,7 +337,7 @@ async function fetchJson(config, url, options, timeoutMs = LOCAL_TIMEOUT_MS) {
   if (callerSignal) signals.push(callerSignal);
   const response = await fetch(url, {
     ...init,
-    headers: headers(config),
+    headers: { ...headers(config), ...init.headers },
     signal: AbortSignal.any(signals),
   });
   if (!response.ok) {
@@ -626,301 +596,64 @@ function historyUrl(config, params) {
   return url;
 }
 
-function stripHeredocs(command) {
-  return command.replace(
-    /<<-?\s*["']?([A-Za-z0-9_]+)["']?[\s\S]*?\n\s*\1/g,
-    "",
-  );
-}
-
-function stripQuotedContent(command) {
-  return stripHeredocs(command)
-    .replace(/'[^']*'/g, "''")
-    .replace(/"[^"]*"/g, '""');
-}
-
-function unquoteCommand(command) {
-  return stripHeredocs(command)
-    .replace(/'([^']*)'/g, "$1")
-    .replace(/"([^"]*)"/g, "$1");
-}
-
-function hasRawNetworkDump(command) {
-  const stripped = stripQuotedContent(command);
-  if (!/(^|\s|&&|\|\||;)(curl|wget)\s/i.test(stripped)) return false;
-  return stripped.split(/\s*(?:&&|\|\||;)\s*/).some((segment) => {
-    const value = segment.trim();
-    if (
-      !/(^|\s)(curl|wget)\s/i.test(value) ||
-      /\s(-I|--head)(\s|$)/.test(value)
-    )
+// Only redirect plain public text requests. URL shape is a hint; the server
+// validates addresses and redirects before fetching.
+function isTextUrl(value) {
+  if (typeof value !== "string" || !/^https?:\/\/[^\s\\]+$/i.test(value))
+    return false;
+  const url = URL.parse(value);
+  if (!url || url.username || url.password) return false;
+  for (const key of url.searchParams.keys()) {
+    if (/(?:token|auth|signature|secret|password|api[_-]?key|^sig$)/i.test(key))
       return false;
-    const curl = /\bcurl\b/i.test(value);
-    const fileOutput = curl
-      ? /\s(-o|--output)\s+\S+/.test(value) ||
-        /\s(-O|--remote-name)(\s|$)/.test(value) ||
-        /\s>>?\s*\S+/.test(value)
-      : /\s(-O|--output-document)\s+\S+/.test(value) ||
-        /\s>>?\s*\S+/.test(value);
-    const quiet = curl
-      ? /(^|\s)-[A-Za-z]*s[A-Za-z]*(\s|$)/.test(value) ||
-        /\s--silent(\s|$)/.test(value)
-      : /(^|\s)-[A-Za-z]*q[A-Za-z]*(\s|$)/.test(value) ||
-        /\s--quiet(\s|$)/.test(value);
-    const verbose = /\s(-v|--verbose|--trace|--trace-ascii|-D\s+-)(\s|$)/.test(
-      value,
-    );
-    const stdout =
-      /\s(-o|--output|-O|--output-document)\s+(-|\/dev\/stdout)(\s|$)/.test(
-        value,
-      );
-    return !fileOutput || !quiet || verbose || stdout;
-  });
+  }
+  const host = url.hostname.replace(/\.$/, "");
+  if (
+    !host.includes(".") ||
+    /\.(?:\d+|local|localhost|internal)$/.test(host) ||
+    /(^|\.)(github\.com|githubusercontent\.com|youtu\.be|youtube\.com|youtube-nocookie\.com|vimeo\.com)$/.test(
+      host,
+    )
+  )
+    return false;
+  const textFormat = /^(?:html?|md|txt|text|json|xml|csv|ya?ml)$/i;
+  const format = url.searchParams.get("format");
+  if (format && !textFormat.test(format)) return false;
+  const file = decodeURIComponent(url.pathname).split("/").at(-1);
+  return !file.includes(".") || textFormat.test(file.split(".").at(-1));
 }
 
-function isInlineNetworkFetch(command) {
-  const visible = stripHeredocs(command);
-  return (
-    /fetch\s*\(\s*["']https?:\/\//i.test(visible) ||
-    /requests\.(get|post|put|patch)\s*\(/i.test(visible) ||
-    /http\.(get|request)\s*\(/i.test(visible)
-  );
-}
-
-function splitTopLevel(command) {
-  const segments = [];
-  let current = "";
-  let quote = null;
-  for (let index = 0; index < command.length; index += 1) {
-    const character = command[index];
-    if (quote) {
-      current += character;
-      if (character === quote) quote = null;
-      continue;
-    }
-    if (character === "'" || character === '"') {
-      quote = character;
-      current += character;
-      continue;
-    }
+function fetchUrls(toolName, input) {
+  if (toolName === "bash") {
+    // Recognize only a single GET dumping to stdout. Never reconstruct a shell command.
+    const command = input?.command;
+    if (typeof command !== "string") return;
+    const args = command.trim().split(/[ \t]+/);
+    const target = args.pop();
+    const prefix = args.join(" ");
     if (
-      (character === "&" && command[index + 1] === "&") ||
-      (character === "|" && command[index + 1] === "|")
-    ) {
-      segments.push(current);
-      current = "";
-      index += 1;
-      continue;
-    }
-    if (character === ";") {
-      segments.push(current);
-      current = "";
-      continue;
-    }
-    current += character;
+      !/^curl(?: (?:-[sfSL]+|--silent|--location))*$/.test(prefix) &&
+      !/^wget(?: -q)? (?:-O ?-|--output-document[ =]-)$/.test(prefix)
+    )
+      return;
+    const match = /^(['"]?)(https?:\/\/[^\s'"`$\\<>|]+)\1$/.exec(target);
+    if (!match || (!match[1] && /[;&()]/.test(match[2]))) return;
+    return [match[2]];
   }
-  segments.push(current);
-  return segments;
+  if (!["fetch", "web_fetch", "webfetch", "fetch_content"].includes(toolName))
+    return;
+  // Unknown options may select auth, extraction, media, or other Pi-only behavior.
+  if (
+    !input ||
+    Object.keys(input).some((key) => !["url", "urls", "mode"].includes(key))
+  )
+    return;
+  if (input.mode !== undefined && input.mode !== "readable") return;
+  if (input.urls === undefined) return [input.url];
+  if (input.url === undefined && Array.isArray(input.urls)) return input.urls;
 }
 
-function unquoteToken(token) {
-  if (typeof token !== "string" || token.length < 2) return token;
-  const first = token[0];
-  const last = token[token.length - 1];
-  return (first === "'" && last === "'") || (first === '"' && last === '"')
-    ? token.slice(1, -1)
-    : token;
-}
-
-function extractFetchOutputPaths(command) {
-  const outputTarget = "('[^']*'|\"[^\"]*\"|[^\\s]+)";
-  const paths = [];
-  for (const segment of splitTopLevel(stripHeredocs(command))) {
-    const bare = stripQuotedContent(segment);
-    if (
-      !/(?:^|\s)(?:curl|wget)(?:\s|$)/i.test(bare) ||
-      /(?:^|\s)(?:-I|--head)(?:\s|$)/.test(bare)
-    ) {
-      continue;
-    }
-    const wget = /(?:^|\s)wget(?:\s|$)/i.test(bare);
-    const flags = wget ? "-[oO]" : "-o";
-    const flagPattern = new RegExp(
-      `(?:^|\\s)(?:(?:--output-document|--output)(?:\\s+|=)|${flags}\\s+)${outputTarget}`,
-      "g",
-    );
-    for (const match of segment.matchAll(flagPattern)) {
-      const path = unquoteToken(match[1]);
-      if (path && !["-", "/dev/stdout", "/dev/null"].includes(path))
-        paths.push(path);
-    }
-    const redirectPattern = new RegExp(`(?:^|\\s)>>?\\s*${outputTarget}`, "g");
-    for (const match of segment.matchAll(redirectPattern)) {
-      const path = unquoteToken(match[1]);
-      if (path && !["/dev/stdout", "/dev/null"].includes(path))
-        paths.push(path);
-    }
-  }
-  return paths;
-}
-
-function isDegenerateTaint(path) {
-  if (typeof path !== "string" || !path.trim()) return true;
-  return /^["']+$/.test(path.trim()) || /^["']+$/.test(basename(path.trim()));
-}
-
-function resolveLiteralPath(config, cwd, path) {
-  if (!path) return path;
-  let resolved = path.startsWith("~") ? join(config.home, path.slice(1)) : path;
-  if (!isAbsolute(resolved)) resolved = resolve(cwd || process.cwd(), resolved);
-  return resolved;
-}
-
-function taintedStatePath(config, sessionId) {
-  const safeSession = String(sessionId || "unknown")
-    .replace(/[^a-zA-Z0-9._-]+/g, "_")
-    .slice(0, 120);
-  return join(config.markerRoot, `pi-${safeSession}`, "tainted.json");
-}
-
-function loadTainted(config, sessionId) {
-  try {
-    const state = JSON.parse(
-      readFileSync(taintedStatePath(config, sessionId), "utf8"),
-    );
-    return new Set(
-      (Array.isArray(state.paths) ? state.paths : []).filter(
-        (path) => !isDegenerateTaint(path),
-      ),
-    );
-  } catch (error) {
-    return new Set();
-  }
-}
-
-function saveTainted(config, sessionId, paths) {
-  try {
-    const statePath = taintedStatePath(config, sessionId);
-    const bounded = [...paths].slice(-TAINTED_MAX_PATHS);
-    mkdirSync(dirname(statePath), { recursive: true });
-    writeFileSync(statePath, JSON.stringify({ paths: bounded }), "utf8");
-  } catch (error) {
-    writeLog(
-      config,
-      new QuillExtensionError("Taint persistence failed", { cause: error }),
-    );
-  }
-}
-
-function recordTainted(config, sessionId, cwd, paths) {
-  if (!paths.length) return;
-  const tainted = loadTainted(config, sessionId);
-  for (const path of paths) {
-    if (isDegenerateTaint(path)) continue;
-    tainted.add(path);
-    const resolved = resolveLiteralPath(config, cwd, path);
-    if (resolved && resolved !== path && !isDegenerateTaint(resolved))
-      tainted.add(resolved);
-  }
-  saveTainted(config, sessionId, tainted);
-}
-
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function commandReadsTaintedPath(command, tainted) {
-  if (!command || !tainted.size) return null;
-  const stripped = stripQuotedContent(command);
-  if (!READER_COMMAND_PATTERN.test(stripped)) return null;
-  const unquoted = unquoteCommand(command);
-  for (const path of tainted) {
-    if (isDegenerateTaint(path)) continue;
-    const pattern = new RegExp(
-      `(?:^|[\\s=])${escapeRegExp(path)}(?:[\\s)>;|&]|$)`,
-    );
-    if (pattern.test(stripped) || pattern.test(unquoted)) return path;
-  }
-  return null;
-}
-
-function readTargetsTaintedPath(config, cwd, path, tainted) {
-  if (!path || !tainted.size) return null;
-  if (tainted.has(path)) return path;
-  const resolved = resolveLiteralPath(config, cwd, path);
-  return resolved && tainted.has(resolved) ? resolved : null;
-}
-
-function extractFetchUrls(command) {
-  const urls = [];
-  const seen = new Set();
-  const pattern = /https?:\/\/[^\s<>|`]+/gi;
-  let match;
-  while ((match = pattern.exec(stripHeredocs(command || ""))) !== null) {
-    let url = match[0];
-    const quote = url.search(/["']/);
-    if (quote >= 0) url = url.slice(0, quote);
-    url = url.replace(/[\r\n\t]+/g, "").replace(/[.,;:!?\]]+$/g, "");
-    while (url.endsWith(")")) {
-      const opens = (url.match(/\(/g) || []).length;
-      const closes = (url.match(/\)/g) || []).length;
-      if (closes <= opens) break;
-      url = url.slice(0, -1);
-    }
-    if (url && !seen.has(url)) {
-      seen.add(url);
-      urls.push(url);
-      if (urls.length === 2) break;
-    }
-  }
-  return urls;
-}
-
-function looksLikeApiJson(url) {
-  return (
-    !BINARY_URL_EXT_RE.test(url) &&
-    (/^https?:\/\/api\./i.test(url) ||
-      /[?&]format=json|\.json(\?|$)|\/api\//i.test(url))
-  );
-}
-
-function fetchDenyReason(command, explicitUrls = []) {
-  const urls = explicitUrls.length ? explicitUrls : extractFetchUrls(command);
-  const lines = ["Quill context routing blocked a raw network fetch."];
-  if (urls.length) {
-    lines.push("", "Run this instead:");
-    for (const url of urls) {
-      lines.push(`  quill_fetch_and_index(url=${JSON.stringify(url)})`);
-      if (looksLikeApiJson(url)) {
-        lines.push(
-          `  quill_execute(command=${JSON.stringify(`curl -sS ${url} | jq .`)})`,
-        );
-      }
-    }
-    lines.push("", "Then use quill_search_context to retrieve focused chunks.");
-  } else {
-    lines.push(
-      "Use quill_execute for a bounded curl and jq workflow, or quill_fetch_and_index for pages.",
-    );
-  }
-  lines.push(
-    "",
-    "Do not bypass this by fetching to a file and reading it back with cat, jq, grep, sed, awk, or read.",
-    "Use curl or wget file output only for binary artifacts you will run or install.",
-  );
-  return lines.join("\n");
-}
-
-function taintedReadDenyReason(tool, path) {
-  return [
-    `Quill context routing blocked ${tool} on ${path} because that path was written by an earlier curl/wget in this session.`,
-    "Reading freshly fetched network content into the transcript defeats context routing.",
-    "Use quill_search_context if the response was indexed, or quill_execute to re-fetch with bounded output.",
-    "If the path now holds unrelated scratch data, use another filename and try again.",
-  ].join("\n");
-}
-
-function postRoutingTelemetry(config, event, ctx, reason, route) {
+function postRoutingTelemetry(config, event, ctx, returnedBytes) {
   if (!FEATURES.context_telemetry) return;
   try {
     const timestamp = new Date().toISOString();
@@ -931,16 +664,15 @@ function postRoutingTelemetry(config, event, ctx, reason, route) {
       provider: "pi",
       sessionId,
       hostname: config.hostname,
-      cwd: ctx.cwd || null,
       timestamp,
       eventType: "router.denial",
       source: "context-router",
       decision: "deny",
       category: "routing",
-      reason,
+      reason: "public-text-fetch",
       delivered: true,
       indexedBytes: null,
-      returnedBytes: Buffer.byteLength(reason, "utf8"),
+      returnedBytes,
       inputBytes: Buffer.byteLength(JSON.stringify(event.input || {}), "utf8"),
       tokensIndexedEst: 0,
       tokensReturnedEst: 0,
@@ -949,7 +681,7 @@ function postRoutingTelemetry(config, event, ctx, reason, route) {
       estimateMethod: "none",
       estimateConfidence: 0,
       sourceRef: null,
-      metadata: { eventCount: 1, toolName: event.toolName, route },
+      metadata: { eventCount: 1, toolName: event.toolName },
     };
     body.eventId = `ctx_${createHash("sha256").update(JSON.stringify(body)).digest("hex").slice(0, 32)}`;
     void fetch(`${config.main}/api/v1/context-savings/events`, {
@@ -977,67 +709,31 @@ function postRoutingTelemetry(config, event, ctx, reason, route) {
   }
 }
 
-function deny(config, event, ctx, reason, route) {
-  postRoutingTelemetry(config, event, ctx, reason, route);
-  return { block: true, reason };
+function fetchRetryKey(ctx, url) {
+  return stableId("fetch", ctx.sessionManager.getSessionId(), url);
 }
 
-function routeToolCall(config, event, ctx) {
-  if (!event || typeof event.toolName !== "string") return undefined;
-  const sessionId = ctx.sessionManager.getSessionId();
-  const input = event.input || {};
+function routeToolCall(pi, config, event, ctx, nativeRetries) {
+  const urls = fetchUrls(event.toolName, event.input);
+  if (!urls?.length || !urls.every(isTextUrl)) return;
   if (
-    ["fetch", "web_fetch", "webfetch", "fetch_content"].includes(event.toolName)
-  ) {
-    const urls = Array.isArray(input.urls)
-      ? input.urls.filter((url) => typeof url === "string")
-      : [];
-    if (!urls.length && typeof input.url === "string") urls.push(input.url);
-    return deny(config, event, ctx, fetchDenyReason("", urls), "webfetch");
-  }
-  if (event.toolName === "bash") {
-    const command = typeof input.command === "string" ? input.command : "";
-    if (!command) return undefined;
-    if (hasRawNetworkDump(command) || isInlineNetworkFetch(command)) {
-      return deny(
-        config,
-        event,
-        ctx,
-        fetchDenyReason(command),
-        "raw-network-fetch",
-      );
-    }
-    const tainted = loadTainted(config, sessionId);
-    const hit = commandReadsTaintedPath(command, tainted);
-    if (hit)
-      return deny(
-        config,
-        event,
-        ctx,
-        taintedReadDenyReason("bash", hit),
-        "tainted-read-bash",
-      );
-    recordTainted(config, sessionId, ctx.cwd, extractFetchOutputPaths(command));
-    return undefined;
-  }
-  if (event.toolName === "read") {
-    const path = typeof input.path === "string" ? input.path : "";
-    const hit = readTargetsTaintedPath(
-      config,
-      ctx.cwd,
-      path,
-      loadTainted(config, sessionId),
-    );
-    if (hit)
-      return deny(
-        config,
-        event,
-        ctx,
-        taintedReadDenyReason("read", hit),
-        "tainted-read",
-      );
-  }
-  return undefined;
+    nativeRetries.size &&
+    urls.some((url) => nativeRetries.delete(fetchRetryKey(ctx, url)))
+  )
+    return;
+  const active = pi.getActiveTools?.();
+  if (
+    !active?.includes("quill_fetch_and_index") ||
+    !active.includes("quill_search_context")
+  )
+    return;
+  const reason = [
+    "Use Quill to index public text without dumping it into the conversation:",
+    ...urls.map((url) => `quill_fetch_and_index(url=${JSON.stringify(url)})`),
+    "Use quill_search_context to retrieve focused excerpts.",
+  ].join("\n");
+  postRoutingTelemetry(config, event, ctx, Buffer.byteLength(reason));
+  return { block: true, reason };
 }
 
 async function consumeTelemetryResponse(config, response, label) {
@@ -1254,386 +950,6 @@ export function buildQuillTrackingEntry(event, generation = {}) {
       },
     },
   };
-}
-
-function fixtureEvent(index, fields = {}) {
-  return buildProtocolV2Event({
-    event_uuid: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
-    event: "session_start",
-    normalized_host: "pi-host",
-    session_id: "session-root",
-    process_instance_id: "10000000-0000-4000-8000-000000000001",
-    sequence: index,
-    origin_at: "2026-08-18T02:00:00.000Z",
-    occurred_at: `2026-08-18T02:00:${String(index).padStart(2, "0")}.000Z`,
-    delivery_source: "live",
-    reason: "startup",
-    lineage: { kind: "root" },
-    ...fields,
-  });
-}
-
-export function protocolV2FixtureJsonl() {
-  const cases = [];
-  const add = (name, kind, expectation, coverage, value, error_code) => {
-    cases.push({
-      name,
-      kind,
-      expectation,
-      coverage,
-      ...(error_code ? { error_code } : {}),
-      wire: JSON.stringify(value),
-    });
-  };
-
-  const startCases = [
-    ["startup", "live", { kind: "root" }, {}],
-    [
-      "reload",
-      "live",
-      { kind: "linked", parent_session_id: "session-parent" },
-      {},
-    ],
-    [
-      "new",
-      "live",
-      { kind: "agent", parent_session_id: "session-parent" },
-      { previous_session_id: "session-old", agent_role: "reviewer" },
-    ],
-    [
-      "resume",
-      "reconciliation",
-      { kind: "unresolved", reason: "subagent_parent_unavailable" },
-      { previous_session_id: "session-old", agent_role: "researcher" },
-    ],
-    [
-      "fork",
-      "reconciliation",
-      { kind: "linked", parent_session_id: "session-parent" },
-      { previous_session_id: "session-old" },
-    ],
-  ];
-  startCases.forEach(([reason, delivery_source, lineage, options], offset) => {
-    const event = fixtureEvent(offset + 1, {
-      reason,
-      delivery_source,
-      lineage,
-      ...options,
-    });
-    add(
-      `envelope.start.${reason}`,
-      "envelope",
-      "accept",
-      [
-        `start:${reason}`,
-        `delivery:${delivery_source}`,
-        `lineage:${lineage.kind}`,
-        `option:previous_session_id:${options.previous_session_id ? "present" : "omitted"}`,
-        `option:agent_role:${options.agent_role ? "present" : "omitted"}`,
-      ],
-      buildProtocolV2Envelope([event]),
-    );
-  });
-
-  ["quit", "reload", "new", "resume", "fork"].forEach((reason, offset) => {
-    const event = fixtureEvent(offset + 6, {
-      event: "session_end",
-      reason,
-      delivery_source: offset === 4 ? "reconciliation" : "live",
-    });
-    add(
-      `envelope.end.${reason}`,
-      "envelope",
-      "accept",
-      [`end:${reason}`, `delivery:${event.delivery_source}`],
-      buildProtocolV2Envelope([event]),
-    );
-  });
-
-  const lineageEvents = [
-    { kind: "root" },
-    { kind: "linked", parent_session_id: "session-parent" },
-    { kind: "agent", parent_session_id: "session-parent" },
-    { kind: "unresolved", reason: "parent_header_unavailable" },
-  ];
-  lineageEvents.forEach((lineage, offset) => {
-    const event = fixtureEvent(offset + 11, {
-      event: "lineage",
-      lineage,
-      ...(lineage.kind === "agent" ? { agent_role: "reviewer" } : {}),
-    });
-    add(
-      `envelope.lineage.${lineage.kind}`,
-      "envelope",
-      "accept",
-      [
-        `lineage:${lineage.kind}`,
-        `option:agent_role:${event.agent_role ? "present" : "omitted"}`,
-      ],
-      buildProtocolV2Envelope([event]),
-    );
-  });
-
-  const entryEvent = fixtureEvent(15, {
-    reason: "new",
-    lineage: { kind: "agent", parent_session_id: "session-parent" },
-    previous_session_id: "session-old",
-    agent_role: "reviewer",
-  });
-  add(
-    "entry.valid",
-    "entry",
-    "accept",
-    ["entry:schema:2", "option:agent_role:present"],
-    buildQuillTrackingEntry(entryEvent),
-  );
-
-  const invalidEnvelope = buildProtocolV2Envelope([fixtureEvent(16)]);
-  invalidEnvelope.unexpected = true;
-  add(
-    "envelope.invalid_field",
-    "envelope",
-    "reject",
-    ["invalid:field", "invalid:envelope_field"],
-    invalidEnvelope,
-    "invalid_envelope",
-  );
-  const invalidEvent = { ...fixtureEvent(17), unexpected: true };
-  add(
-    "event.invalid_field",
-    "envelope",
-    "reject",
-    ["invalid:field", "invalid:event_field"],
-    buildProtocolV2Envelope([invalidEvent]),
-    "invalid_event",
-  );
-  const invalidLineageEvent = fixtureEvent(18, {
-    lineage: { kind: "root", unexpected: true },
-  });
-  add(
-    "lineage.invalid_field",
-    "envelope",
-    "reject",
-    ["invalid:field", "invalid:lineage_field"],
-    buildProtocolV2Envelope([invalidLineageEvent]),
-    "invalid_event",
-  );
-  const nullOptionEvent = fixtureEvent(19, {
-    reason: "new",
-    previous_session_id: null,
-  });
-  add(
-    "event.null_option",
-    "envelope",
-    "reject",
-    ["invalid:field", "invalid:optional_null"],
-    buildProtocolV2Envelope([nullOptionEvent]),
-    "invalid_event",
-  );
-
-  for (const [name, generation, coverage, error] of [
-    [
-      "protocol_older",
-      { protocol: 1 },
-      "mismatch:protocol:older",
-      "protocol_mismatch",
-    ],
-    [
-      "protocol_newer",
-      { protocol: 3 },
-      "mismatch:protocol:newer",
-      "protocol_mismatch",
-    ],
-  ]) {
-    add(
-      `envelope.${name}`,
-      "envelope",
-      "reject",
-      [coverage],
-      buildProtocolV2Envelope([fixtureEvent(20)], generation),
-      error,
-    );
-  }
-
-  add(
-    "envelope.legacy_generation",
-    "envelope",
-    "accept",
-    ["generation:legacy-compatible"],
-    buildProtocolV2Envelope([fixtureEvent(20)], {
-      reporter_version: "0.1.0",
-      quill_build: "0.9.0",
-      capability_digest: "0".repeat(64),
-    }),
-  );
-
-  for (const [schema, direction] of [
-    [1, "older"],
-    [3, "newer"],
-  ]) {
-    add(
-      `entry.schema_${direction}`,
-      "entry",
-      "reject",
-      [`mismatch:schema:${direction}`],
-      buildQuillTrackingEntry(entryEvent, { schema }),
-      "tracking_schema_mismatch",
-    );
-  }
-
-  // Span receipts are persisted-only; the same builder that appends them in
-  // production freezes their bytes here.
-  const toolSpan = {
-    session_id: "session-root",
-    event: "tool_span",
-    tool_call_id: "call-1",
-    started_at_ms: 1786694400000,
-    ended_at_ms: 1786694400250,
-  };
-  const thinkingSpan = {
-    session_id: "session-root",
-    event: "thinking_span",
-    message_id: "assistant-1",
-    content_index: 0,
-    started_at_ms: 1786694400000,
-    ended_at_ms: 1786694401500,
-  };
-  add(
-    "span.tool",
-    "span",
-    "accept",
-    ["span:tool_span"],
-    buildQuillTrackingEntry(toolSpan),
-  );
-  add(
-    "span.thinking",
-    "span",
-    "accept",
-    ["span:thinking_span"],
-    buildQuillTrackingEntry(thinkingSpan),
-  );
-  add(
-    "span.legacy_generation",
-    "span",
-    "accept",
-    ["span:generation:legacy-compatible"],
-    buildQuillTrackingEntry(toolSpan, {
-      reporter_version: "0.2.0",
-      quill_build: "0.9.0",
-      capability_digest: "0".repeat(64),
-    }),
-  );
-  add(
-    "span.inverted",
-    "span",
-    "reject",
-    ["span:invalid:inverted"],
-    buildQuillTrackingEntry({ ...toolSpan, ended_at_ms: toolSpan.started_at_ms - 1 }),
-    "invalid_event",
-  );
-  add(
-    "span.missing_field",
-    "span",
-    "reject",
-    ["span:invalid:missing_field"],
-    buildQuillTrackingEntry({ ...thinkingSpan, content_index: undefined }),
-    "invalid_event",
-  );
-  add(
-    "span.unknown_field",
-    "span",
-    "reject",
-    ["span:invalid:field"],
-    buildQuillTrackingEntry({ ...toolSpan, unexpected: true }),
-    "invalid_event",
-  );
-
-  add(
-    "response.accepted",
-    "response",
-    "accept",
-    [
-      "handshake:accepted",
-      "outcome:applied",
-      "outcome:duplicate",
-      "outcome:stale",
-    ],
-    {
-      status: "accepted",
-      quill_build: PI_PROTOCOL_V2_QUILL_BUILD,
-      protocol: PI_PROTOCOL_V2,
-      reporter_version: PI_PROTOCOL_V2_REPORTER_VERSION,
-      capability_digest: PI_PROTOCOL_V2_CAPABILITY_DIGEST,
-      outcomes: ["applied", "duplicate", "stale"],
-    },
-  );
-  add(
-    "response.unknown_session",
-    "response",
-    "accept",
-    [
-      "outcome:unknown_session",
-      "response:409",
-      "option:required:omitted",
-      "option:retry_after_ms:omitted",
-    ],
-    {
-      status: "error",
-      code: "unknown_session",
-      message: "Session lifecycle must be reannounced",
-    },
-  );
-  add(
-    "response.rate_limited",
-    "response",
-    "accept",
-    [
-      "response:429",
-      "option:required:omitted",
-      "option:retry_after_ms:present",
-    ],
-    {
-      status: "error",
-      code: "rate_limited",
-      message: "Retry after the bounded delay",
-      retry_after_ms: 1500,
-    },
-  );
-
-  // Exact `/api/v1/pi/track` request bytes for every lifecycle builder in
-  // this file, so the real router is asserted against what the extension emits
-  // rather than against shapes it already accepts.
-  const wireHeaders = headers(
-    {
-      secret: "fixture-secret",
-      hostname: "pi-host",
-      quillRoot: "protocol-v2-fixture",
-    },
-    true,
-  );
-  delete wireHeaders.Authorization;
-  wireHeaders["X-Quill-Pi-Process"] = "10000000-0000-4000-8000-000000000001";
-  const addWire = (events, status, value) => {
-    cases.push({
-      name: `wire.${events.join("+")}`,
-      kind: "wire",
-      expectation: "accept",
-      coverage: events.map((event) => `track:event:${event}`),
-      status,
-      headers: wireHeaders,
-      wire: JSON.stringify(value),
-    });
-  };
-  addWire(["session_start"], 202, buildProtocolV2Envelope([fixtureEvent(21)]));
-  addWire(
-    ["session_end"],
-    202,
-    buildProtocolV2Envelope([
-      fixtureEvent(22, { event: "session_end", reason: "quit" }),
-    ]),
-  );
-
-  return `${cases.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
 }
 
 function persistLifecycle(config, state, info, type, fields) {
@@ -1897,13 +1213,58 @@ function registerTracking(pi, config, trackingOnlyChild) {
       return undefined;
     });
   });
+}
 
+function filterSharedInstructions(event) {
+  const options = event.systemPromptOptions;
+  const agentDir =
+    process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+  const path = resolve(agentDir, "AGENTS.md");
+  const file = options?.contextFiles?.find((entry) => entry.path === path);
+  if (!file?.content.includes("<!-- quill-managed:pi:start")) return;
+
+  // Only complete, non-nested pairs in Pi's global file belong to this edit.
+  const markers = [
+    ...file.content.matchAll(
+      /^<!-- quill-managed:([\w-]+):(start|start:appended|end) -->\r?$/gm,
+    ),
+  ];
+  if (markers.length % 2) return;
+  let content = file.content;
+  let hasPi = false;
+  for (let i = markers.length - 2; i >= 0; i -= 2) {
+    const start = markers[i];
+    const end = markers[i + 1];
+    const appended = start[1] === "pi" && start[2] === "start:appended";
+    if ((!appended && start[2] !== "start") || end[2] !== "end" || start[1] !== end[1]) return;
+    if (start[1] === "pi") hasPi = true;
+    if (start[1] === "codex" || start[1] === "claude") {
+      content =
+        content.slice(0, start.index) +
+        content.slice(end.index + end[0].length);
+    }
+  }
+  if (!hasPi || content === file.content) return;
+  if (options.sections) {
+    file.content = content;
+    return;
+  }
+  // Pi 0.84 only applies a returned prompt. Never replace a partial or ambiguous match.
+  const prompt = event.systemPrompt;
+  const index = prompt?.indexOf(file.content);
+  if (index >= 0 && index === prompt.lastIndexOf(file.content)) {
+    return { systemPrompt: prompt.replace(file.content, () => content) };
+  }
 }
 
 function configureExtension(pi, config) {
   const trackingOnlyChild = process.env.PI_SUBAGENT_CHILD === "1";
-  if (FEATURES.context_preservation && !trackingOnlyChild) {
+  if (!trackingOnlyChild) {
+    registerHandler(pi, config, "before_agent_start", filterSharedInstructions);
+    const nativeRetries = new Set();
+    let fetchRegistered = false;
     for (const tool of TOOLS) {
+      if (tool.kind !== "history" && !FEATURES.context_preservation) continue;
       try {
         pi.registerTool({
           name: tool.name,
@@ -1931,6 +1292,7 @@ function configureExtension(pi, config) {
                 `${config.context}/api/v1/context/${tool.endpoint}`,
                 {
                   method: "POST",
+                  headers: contextTelemetryHeaders(config, ctx),
                   body: JSON.stringify(payload),
                   signal,
                 },
@@ -1938,10 +1300,26 @@ function configureExtension(pi, config) {
               );
               return success(data);
             } catch (error) {
+              // Allow one native retry per failed URL without retaining URLs or probing Quill.
+              if (tool.endpoint === "fetch") {
+                try {
+                  nativeRetries.add(fetchRetryKey(ctx, params.url));
+                  if (nativeRetries.size > 32)
+                    nativeRetries.delete(nativeRetries.values().next().value);
+                } catch (cause) {
+                  writeLog(
+                    config,
+                    new QuillExtensionError("Missing fetch retry identity", {
+                      cause,
+                    }),
+                  );
+                }
+              }
               return unavailable(error);
             }
           },
         });
+        if (tool.endpoint === "fetch") fetchRegistered = true;
       } catch (error) {
         writeLog(
           config,
@@ -1951,17 +1329,18 @@ function configureExtension(pi, config) {
         );
       }
     }
-    registerHandler(pi, config, "tool_call", (event, ctx) => {
-      try {
-        return routeToolCall(config, event, ctx);
-      } catch (error) {
-        writeLog(
-          config,
-          new QuillExtensionError("Context routing failed", { cause: error }),
-        );
-        return undefined;
-      }
-    });
+    if (fetchRegistered) {
+      registerHandler(pi, config, "tool_call", (event, ctx) => {
+        try {
+          return routeToolCall(pi, config, event, ctx, nativeRetries);
+        } catch (error) {
+          writeLog(
+            config,
+            new QuillExtensionError("Context routing failed", { cause: error }),
+          );
+        }
+      });
+    }
   }
 
   if (FEATURES.activity_tracking) {

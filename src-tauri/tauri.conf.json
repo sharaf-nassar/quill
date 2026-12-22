@@ -13,7 +13,8 @@
     "resources": [
       "claude-integration/**/*",
       "codex-integration/**/*",
-      "pi-integration/**/*"
+      "pi-integration/quill.ts",
+      "pi-integration/agents-md-section.md"
     ],
     "createUpdaterArtifacts": "v1Compatible",
     "macOS": {

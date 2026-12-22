@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -29,6 +29,7 @@ function ConfirmDialog({
   onConfirm,
 }: ConfirmDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const descriptionId = useId();
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -42,6 +43,7 @@ function ConfirmDialog({
       ref={dialogRef}
       className="confirm-dialog"
       aria-label={title}
+      aria-describedby={descriptionId}
       onCancel={(event) => {
         // Escape while busy must not dismiss, matching the button guards.
         if (busy) event.preventDefault();
@@ -60,7 +62,7 @@ function ConfirmDialog({
       }}
     >
       <h2 className="confirm-dialog-title">{title}</h2>
-      <p className="confirm-dialog-description">{description}</p>
+      <p id={descriptionId} className="confirm-dialog-description">{description}</p>
       {children}
       <div className="confirm-dialog-actions">
         <button className="confirm-dialog-btn" onClick={onCancel} disabled={busy}>

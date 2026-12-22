@@ -94,9 +94,8 @@ fn config_root() -> PathBuf {
 
 /// `~/.config/quill/`, namespaced for a non-production identity.
 ///
-/// Quill's own state under this root — the context store, deployment
-/// staging, the Pi spool — relocates with the identity, so a dev run neither
-/// reads nor rewrites the installed app's data.
+/// The context store and deployment staging move with the identity so a dev
+/// run neither reads nor rewrites the installed app's data.
 pub fn quill_config_dir() -> PathBuf {
     config_root().join(quill_dir_name())
 }

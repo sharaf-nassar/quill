@@ -526,7 +526,7 @@ fn restore_snapshot_files(backup: &Path, errors: &mut Vec<String>) {
 
 fn restore_snapshot_file(backup: &Path, file: &BackupFile) -> Result<(), String> {
     let Some(data) = &file.data else {
-        return remove_path(&file.path).map_err(|err| {
+        return remove_snapshot_file(&file.path).map_err(|err| {
             format!(
                 "Failed to remove newly created {}: {err}",
                 file.path.display()
@@ -539,7 +539,7 @@ fn restore_snapshot_file(backup: &Path, file: &BackupFile) -> Result<(), String>
             file.path.display()
         )
     })?;
-    remove_path(&file.path).map_err(|err| {
+    remove_snapshot_file(&file.path).map_err(|err| {
         format!(
             "Failed to remove current {} before restore: {err}",
             file.path.display()
@@ -549,6 +549,14 @@ fn restore_snapshot_file(backup: &Path, file: &BackupFile) -> Result<(), String>
     fs::write(&file.path, &contents)
         .map_err(|err| format!("Failed to restore {}: {err}", file.path.display()))?;
     apply_mode(&file.path, file.mode)
+}
+
+fn remove_snapshot_file(path: &Path) -> std::io::Result<()> {
+    // A directory now at a captured file path is not owned by the transaction.
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 fn apply_mode(path: &Path, mode: Option<u32>) -> Result<(), String> {

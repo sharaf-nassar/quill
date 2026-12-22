@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use axum::{
     Json, Router,
@@ -17,7 +16,7 @@ use std::sync::Mutex;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 use crate::integrations::IntegrationProvider;
 use crate::models::{
@@ -63,8 +62,6 @@ const MAX_RESULT_IMAGE_COUNT: i64 = MAX_REMOTE_EVIDENCE_LEN as i64;
 const MAX_MESSAGES_PER_REQUEST: usize = 500;
 const REMOTE_ASSISTANT_TOOL_USE_TYPE: &str = "assistant_tool_use";
 const SESSION_NOTIFY_DEBOUNCE_MS: u64 = 250;
-const PI_SPOOL_RETIRE_INTERVAL: Duration = Duration::from_secs(15);
-const PI_SPOOL_RETIRE_GAP: &str = "spool_retired_without_import";
 const PI_REPORTER_ENABLED_KEY: &str = "pi_reporter.enabled";
 
 struct PendingSessionNotify {
@@ -84,7 +81,6 @@ struct ServerState {
     app_handle: tauri::AppHandle,
     session_index: Option<Arc<sessions::SessionIndex>>,
     live_tracker: Arc<crate::live_tracker::LiveTracker>,
-    demo_mode: bool,
 }
 
 struct PiTrackRouteState {
@@ -107,6 +103,62 @@ fn check_auth(headers: &HeaderMap, secret: &str) -> bool {
     // Length mismatch returns false immediately, but our secret is a
     // fixed-length hex string so length is not sensitive.
     token.as_bytes().ct_eq(secret.as_bytes()).into()
+}
+
+struct ContextListener {
+    storage: &'static Storage,
+    secret: String,
+    handle: tokio::sync::Mutex<Option<crate::context_store::ContextServerHandle>>,
+}
+
+pub(crate) fn context_store_path() -> PathBuf {
+    crate::data_paths::quill_config_dir().join("context/context.db")
+}
+
+fn context_enabled(storage: &Storage) -> Result<bool, String> {
+    Ok(
+        storage.get_setting(CONTEXT_HTTP_ENABLED_KEY)?.as_deref() == Some("true")
+            && crate::integrations::load_integration_features(storage)?.context_preservation,
+    )
+}
+
+// Read committed gates under the lock so racing startup repair and UI changes
+// cannot reapply an older decision. Only the owner of the main port may bind.
+pub(crate) async fn sync_context_listener(app: &tauri::AppHandle) -> Result<(), String> {
+    let Some(listener) = app.try_state::<ContextListener>() else {
+        // The main server performs the initial sync as soon as it binds.
+        return Ok(());
+    };
+    let mut handle = listener.handle.lock().await;
+    let storage = listener.storage;
+    let enabled = crate::run_blocking(move || context_enabled(storage));
+    if !matches!(enabled, Ok(true)) {
+        if let Some(server) = handle.take() {
+            server.stop().await;
+        }
+        return enabled.map(|_| ());
+    }
+    if handle.is_none() {
+        *handle =
+            crate::context_store::spawn_context_server(crate::context_store::ContextServerConfig {
+                enabled: true,
+                port: crate::integrations::config_contract::context_port(),
+                db_path: context_store_path(),
+                secret: listener.secret.clone(),
+                allowed_roots: [dirs::home_dir(), Some(std::env::temp_dir())]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                execute_enabled: Arc::new(move || context_enabled(storage).unwrap_or(false)),
+                telemetry_storage: Some(storage),
+                telemetry_app: Some(app.clone()),
+            })
+            .await?;
+        if let Some(server) = &*handle {
+            log::info!("Context HTTP server listening on {}", server.addr);
+        }
+    }
+    Ok(())
 }
 
 pub async fn start_server(
@@ -164,51 +216,15 @@ pub async fn start_server(
         app_handle,
         session_index,
         live_tracker,
-        demo_mode: std::env::var("QUILL_DEMO_MODE").ok().as_deref() == Some("1"),
     });
-    spawn_pi_spool_retirement(Arc::clone(&state));
-
-    // The main router below is intentionally reachable on 0.0.0.0. Context
-    // routes, especially execute, live on a separate loopback listener and
-    // remain absent until an integration consumer sets this key.
-    let context_enabled = storage
-        .get_setting(CONTEXT_HTTP_ENABLED_KEY)
-        .ok()
-        .flatten()
-        .is_some_and(|value| value == "true");
-    let context_port = crate::integrations::config_contract::context_port();
-    let context_db = crate::data_paths::quill_config_dir().join("context/context.db");
-    let allowed_roots = [dirs::home_dir(), Some(std::env::temp_dir())]
-        .into_iter()
-        .flatten()
-        .collect();
-    let execute_enabled: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-        crate::integrations::load_integration_features(storage)
-            .is_ok_and(|features| features.context_preservation)
+    state.app_handle.manage(ContextListener {
+        storage,
+        secret,
+        handle: tokio::sync::Mutex::new(None),
     });
-    let _context_server = match crate::context_store::spawn_context_server(
-        crate::context_store::ContextServerConfig {
-            enabled: context_enabled,
-            port: context_port,
-            db_path: context_db,
-            secret: secret.clone(),
-            allowed_roots,
-            execute_enabled,
-        },
-    )
-    .await
-    {
-        Ok(handle) => {
-            if let Some(server) = &handle {
-                log::info!("Context HTTP server listening on {}", server.addr);
-            }
-            handle
-        }
-        Err(error) => {
-            log::error!("Could not start context HTTP server: {error}");
-            None
-        }
-    };
+    if let Err(error) = sync_context_listener(&state.app_handle).await {
+        log::error!("Could not start context HTTP server: {error}");
+    }
 
     let app = Router::new()
         .route("/api/v1/health", get(health))
@@ -348,241 +364,6 @@ fn session_messages_rate_limit<'a>(
     } else {
         (shared, MAX_SESSION_MSG_REQUESTS)
     }
-}
-
-#[derive(Default, Debug, PartialEq, Eq)]
-struct PiSpoolRetirementOutcome {
-    removed_files: usize,
-    live_files: usize,
-}
-
-#[derive(Debug)]
-enum PiSpoolRetirementError {
-    File {
-        path: PathBuf,
-        error: std::io::Error,
-    },
-    Storage(String),
-}
-
-impl std::fmt::Display for PiSpoolRetirementError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::File { path, error } => write!(formatter, "{}: {error}", path.display()),
-            Self::Storage(error) => formatter.write_str(error),
-        }
-    }
-}
-
-impl std::error::Error for PiSpoolRetirementError {}
-
-fn pi_spool_pid(name: &str) -> Option<(u32, bool)> {
-    let (original, claimed) = match name.split_once(".jsonl.quill-claimed-") {
-        Some((original, suffix)) if !suffix.is_empty() => (original, true),
-        None => (name.strip_suffix(".jsonl")?, false),
-        _ => return None,
-    };
-    let pid = original.rsplit_once('.')?.1.parse().ok()?;
-    (pid > 0).then_some((pid, claimed))
-}
-
-#[cfg(unix)]
-fn pi_spool_process_alive(pid: u32) -> bool {
-    use nix::errno::Errno;
-    use nix::sys::signal;
-    use nix::unistd::Pid;
-
-    if pid > i32::MAX as u32 {
-        return false;
-    }
-    match signal::kill(Pid::from_raw(pid as i32), None) {
-        Ok(()) | Err(Errno::EPERM) => true,
-        Err(Errno::ESRCH) => false,
-        Err(_) => true,
-    }
-}
-
-#[cfg(not(unix))]
-fn pi_spool_process_alive(_pid: u32) -> bool {
-    // No portable std API exposes process liveness. Claimed artifacts remain
-    // removable; unclaimed files wait for manual retirement on this target.
-    true
-}
-
-fn claim_dead_pi_spool_file(path: &Path) -> Result<PathBuf, PiSpoolRetirementError> {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .expect("validated UTF-8 Pi spool filename");
-    let nonce = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let claimed = path.with_file_name(format!(
-        "{name}.quill-claimed-{}-{nonce}",
-        std::process::id()
-    ));
-    fs::rename(path, &claimed).map_err(|error| PiSpoolRetirementError::File {
-        path: path.to_path_buf(),
-        error,
-    })?;
-    Ok(claimed)
-}
-
-fn retire_pi_spool_once_with(
-    storage: &Storage,
-    root: &Path,
-    process_alive: impl Fn(u32) -> bool,
-) -> Result<PiSpoolRetirementOutcome, PiSpoolRetirementError> {
-    match fs::symlink_metadata(root) {
-        Ok(metadata) if metadata.file_type().is_dir() => {}
-        Ok(_) => {
-            return Err(PiSpoolRetirementError::File {
-                path: root.to_path_buf(),
-                error: std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "Pi spool root is not a directory",
-                ),
-            });
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let count = storage
-                .get_setting("pi_spool_retired_count")
-                .map_err(PiSpoolRetirementError::Storage)?
-                .unwrap_or_else(|| "0".to_string());
-            storage
-                .set_settings_atomically(&[
-                    ("pi_spool_cleanup_pending", "complete"),
-                    ("pi_spool_retired_count", &count),
-                    ("pi_extension.spool_gap", PI_SPOOL_RETIRE_GAP),
-                    ("pi_extension.last_error", PI_SPOOL_RETIRE_GAP),
-                ])
-                .map_err(PiSpoolRetirementError::Storage)?;
-            return Ok(PiSpoolRetirementOutcome::default());
-        }
-        Err(error) => {
-            return Err(PiSpoolRetirementError::File {
-                path: root.to_path_buf(),
-                error,
-            });
-        }
-    }
-
-    let mut outcome = PiSpoolRetirementOutcome::default();
-    let entries = fs::read_dir(root).map_err(|error| PiSpoolRetirementError::File {
-        path: root.to_path_buf(),
-        error,
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|error| PiSpoolRetirementError::File {
-            path: root.to_path_buf(),
-            error,
-        })?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Some((pid, claimed)) = pi_spool_pid(&name) else {
-            continue;
-        };
-        let file_type = entry
-            .file_type()
-            .map_err(|error| PiSpoolRetirementError::File {
-                path: entry.path(),
-                error,
-            })?;
-        if !file_type.is_file() {
-            continue;
-        }
-        if !claimed && process_alive(pid) {
-            outcome.live_files += 1;
-            continue;
-        }
-        let path = if claimed {
-            entry.path()
-        } else {
-            claim_dead_pi_spool_file(&entry.path())?
-        };
-        fs::remove_file(&path).map_err(|error| PiSpoolRetirementError::File { path, error })?;
-        outcome.removed_files += 1;
-    }
-
-    let previous = storage
-        .get_setting("pi_spool_retired_count")
-        .map_err(PiSpoolRetirementError::Storage)?
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
-    let count = (previous + outcome.removed_files).to_string();
-    if outcome.live_files == 0 {
-        if fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_none()) {
-            fs::remove_dir(root).map_err(|error| PiSpoolRetirementError::File {
-                path: root.to_path_buf(),
-                error,
-            })?;
-        }
-        storage
-            .set_settings_atomically(&[
-                ("pi_spool_cleanup_pending", "complete"),
-                ("pi_spool_retired_count", &count),
-                ("pi_extension.spool_gap", PI_SPOOL_RETIRE_GAP),
-                ("pi_extension.last_error", PI_SPOOL_RETIRE_GAP),
-            ])
-            .map_err(PiSpoolRetirementError::Storage)?;
-    } else if outcome.removed_files > 0 {
-        storage
-            .set_setting("pi_spool_retired_count", &count)
-            .map_err(PiSpoolRetirementError::Storage)?;
-    }
-    Ok(outcome)
-}
-
-fn pi_spool_root() -> PathBuf {
-    crate::integrations::config_contract::config_path()
-        .parent()
-        .unwrap_or_else(|| Path::new("/tmp"))
-        .join("pi-spool")
-}
-
-fn pi_spool_retirement_ready(storage: &Storage) -> bool {
-    matches!(
-        (
-            storage.get_setting("pi_spool_cleanup_pending"),
-            storage.get_setting("pi_persisted_source_reconciliation_pending"),
-        ),
-        (Ok(Some(pending)), Ok(None)) if pending == "1"
-    )
-}
-
-fn spawn_pi_spool_retirement(state: Arc<ServerState>) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(PI_SPOOL_RETIRE_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            if state.demo_mode || crate::ingest_is_quiesced() {
-                continue;
-            }
-            if !pi_spool_retirement_ready(state.storage) {
-                if !matches!(
-                    state.storage.get_setting("pi_spool_cleanup_pending"),
-                    Ok(Some(value)) if value == "1"
-                ) {
-                    break;
-                }
-                continue;
-            }
-            let storage = state.storage;
-            let result = tokio::task::spawn_blocking(move || {
-                retire_pi_spool_once_with(storage, &pi_spool_root(), pi_spool_process_alive)
-            })
-            .await;
-            match result {
-                Ok(Ok(outcome)) if outcome.live_files == 0 => break,
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => log::warn!("Pi spool retirement failed: {error}"),
-                Err(error) => log::warn!("Pi spool retirement worker failed: {error}"),
-            }
-        }
-    });
 }
 
 fn pi_track_router(state: Arc<PiTrackRouteState>) -> Router {
@@ -1628,7 +1409,7 @@ fn validate_context_savings_batch(
 async fn post_context_savings_events(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(payload): Json<ContextSavingsEventsBatchPayload>,
+    Json(mut payload): Json<ContextSavingsEventsBatchPayload>,
 ) -> impl IntoResponse {
     if !check_auth(&headers, &state.secret) {
         return (
@@ -1652,6 +1433,18 @@ async fn post_context_savings_events(
         );
     }
 
+    // An open Pi session may still send full URLs and shell rewrites until /reload.
+    for event in &mut payload.events {
+        if event.provider == IntegrationProvider::Pi
+            && event.event_type == "router.denial"
+            && event.source == "context-router"
+            && event.reason.as_deref() != Some("public-text-fetch")
+        {
+            event.cwd = None;
+            event.reason = None;
+            event.metadata_json = None;
+        }
+    }
     match state.storage.store_context_savings_events(&payload.events) {
         Ok(result) => {
             let _ = state.app_handle.emit("context-savings-updated", ());
@@ -3019,7 +2812,9 @@ mod observed_subagent_tests {
                 "\n",
                 r#"{"type":"message","id":"asst-1","parentId":null,"timestamp":"2026-08-14T08:00:01Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call-edit","name":"edit","arguments":{"path":"/work/quill/a.rs","edits":[{"oldText":"one\ntwo","newText":"uno\ndos\ntres"}]}}]}}"#,
                 "\n",
-                r#"{"type":"message","id":"asst-2","parentId":"asst-1","timestamp":"2026-08-14T08:00:02Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call-read","name":"read","arguments":{"path":"/home/u/.agents/skills/unslop/SKILL.md"}}]}}"#,
+                r#"{"type":"message","id":"edit-result","parentId":"asst-1","timestamp":"2026-08-14T08:00:02Z","message":{"role":"toolResult","toolCallId":"call-edit","toolName":"edit","isError":false,"content":"Edited a.rs"}}"#,
+                "\n",
+                r#"{"type":"message","id":"asst-2","parentId":"edit-result","timestamp":"2026-08-14T08:00:03Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call-read","name":"read","arguments":{"path":"/home/u/.agents/skills/unslop/SKILL.md"}}]}}"#,
                 "\n",
             ),
         )
@@ -3383,108 +3178,5 @@ mod observed_subagent_tests {
         validate_session_messages_payload(&mut payload).expect("validate Pi runtime payload");
 
         assert_eq!(payload.host, "host");
-    }
-
-    // @lat: [[pi-spool-tests#Pi Spool Retirement Test Specs#Cutover sequencing]]
-    #[test]
-    fn pi_spool_retirement_completes_when_the_root_is_absent() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let storage = Storage::init_at(dir.path().join("usage.db"), false).expect("init storage");
-
-        let outcome = retire_pi_spool_once_with(&storage, &dir.path().join("missing"), |_| false)
-            .expect("retire absent spool");
-        assert_eq!(outcome, PiSpoolRetirementOutcome::default());
-        assert_eq!(
-            storage
-                .get_setting("pi_spool_cleanup_pending")
-                .unwrap()
-                .as_deref(),
-            Some("complete")
-        );
-    }
-
-    // @lat: [[pi-spool-tests#Pi Spool Retirement Test Specs#Owned artifact cleanup]]
-    #[test]
-    fn pi_spool_retirement_never_imports_and_preserves_live_and_foreign_files() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let spool = dir.path().join("pi-spool");
-        std::fs::create_dir(&spool).unwrap();
-        let dead = spool.join("dead.4242.jsonl");
-        let claimed = spool.join("claimed.4243.jsonl.quill-claimed-9-1");
-        let live = spool.join("live.4244.jsonl");
-        let foreign = spool.join("user-notes.jsonl");
-        let legacy_record = serde_json::json!({
-            "endpoint": "/api/v1/pi/track",
-            "payload": { "events": [{ "session_id": "must-not-import" }] }
-        })
-        .to_string();
-        for path in [&dead, &claimed, &live] {
-            std::fs::write(path, format!("{legacy_record}\n")).unwrap();
-        }
-        std::fs::write(&foreign, b"user owned\n").unwrap();
-        let storage = Storage::init_at(dir.path().join("usage.db"), false).unwrap();
-
-        let first = retire_pi_spool_once_with(&storage, &spool, |pid| pid == 4244).unwrap();
-        assert_eq!(first.removed_files, 2);
-        assert_eq!(first.live_files, 1);
-        assert!(!dead.exists());
-        assert!(!claimed.exists());
-        assert!(live.exists());
-        assert!(foreign.exists());
-        assert_eq!(
-            storage
-                .get_setting("pi_spool_cleanup_pending")
-                .unwrap()
-                .as_deref(),
-            Some("1")
-        );
-        assert!(storage.load_pi_recovering_sessions().unwrap().is_empty());
-
-        let second = retire_pi_spool_once_with(&storage, &spool, |_| false).unwrap();
-        assert_eq!(second.removed_files, 1);
-        assert_eq!(second.live_files, 0);
-        assert!(!live.exists());
-        assert!(foreign.exists());
-        assert_eq!(
-            storage
-                .get_setting("pi_spool_cleanup_pending")
-                .unwrap()
-                .as_deref(),
-            Some("complete")
-        );
-        assert_eq!(
-            storage
-                .get_setting("pi_spool_retired_count")
-                .unwrap()
-                .as_deref(),
-            Some("3")
-        );
-        assert_eq!(
-            storage
-                .get_setting("pi_extension.spool_gap")
-                .unwrap()
-                .as_deref(),
-            Some(PI_SPOOL_RETIRE_GAP)
-        );
-        assert!(storage.load_pi_recovering_sessions().unwrap().is_empty());
-    }
-
-    // @lat: [[pi-spool-tests#Pi Spool Retirement Test Specs#Symlink boundary]]
-    #[cfg(unix)]
-    #[test]
-    fn pi_spool_retirement_rejects_symlinked_roots() {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let target = dir.path().join("outside");
-        std::fs::create_dir(&target).unwrap();
-        let outside = target.join("session.4245.jsonl");
-        std::fs::write(&outside, b"owned-looking but outside\n").unwrap();
-        let spool = dir.path().join("pi-spool");
-        symlink(&target, &spool).unwrap();
-        let storage = Storage::init_at(dir.path().join("usage.db"), false).unwrap();
-
-        assert!(retire_pi_spool_once_with(&storage, &spool, |_| false).is_err());
-        assert!(outside.exists());
     }
 }

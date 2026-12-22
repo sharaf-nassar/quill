@@ -21,7 +21,7 @@ The extension registers lifecycle, agent, turn-end, tool-execution, message-upda
 
 ## Protocol v2 fixture contract
 
-Deterministic TypeScript builders freeze the protocol-v2 lifecycle and persisted-entry wire.
+The test-only `protocol-v2-fixture.mjs` generator uses the shipped protocol builders and request headers to freeze the protocol-v2 lifecycle and persisted-entry wire.
 
 The checked-in JSONL covers canonical identity, lifecycle occurrence fields, every start/end reason, delivery source, lineage state, optional field, legacy generation metadata, protocol mismatch, and typed outcome. Valid `quill-tracking` entries contain no prompt, message, or tool output. Live emission and persisted entries use protocol 2.
 
@@ -43,7 +43,7 @@ A persistent session appends `quill-tracking` lifecycle/direct-lineage data thro
 
 ## No-session tracking boundary
 
-A session without a persistent Pi file appends and sends no tracking evidence while retaining the root process's eight tools and context router.
+A session without a persistent Pi file appends and sends no tracking evidence while retaining the root process's five tools and context router when preservation is enabled.
 
 ## Typed bounded delivery
 
@@ -91,17 +91,19 @@ Failed live tracking leaves lifecycle evidence in Pi's buffered/persisted sessio
 
 ## Tracking capability boundary
 
-Root persistent and no-session modes expose exactly eight `quill_` tools plus context routing. `PI_SUBAGENT_CHILD=1` registers tracking only, with no child tools or router.
+Root persistent and no-session modes expose `quill_search_history` independently of context preservation.
+
+Enabling preservation adds `quill_fetch_and_index`, `quill_execute`, `quill_search_context`, `quill_get_context_source`, and context routing. `PI_SUBAGENT_CHILD=1` registers tracking only, with no child tools or router.
 
 Generic launcher configuration may explicitly load the Quill extension and provide best-effort runtime acknowledgement. Quill does not auto-inject the broker-selected path or pin a Quill-specific launcher release; ambient-disabled children without explicit Quill configuration remain unsupported.
 
 ## Tool registration boundary
 
-Pi receives the eight `quill_`-prefixed tools with dependency-free plain JSON Schema parameter objects.
+Pi receives the five `quill_`-prefixed tools with dependency-free plain JSON Schema parameter objects.
 
 ## Feature gates
 
-Rendered `context_preservation`, `activity_tracking`, and `context_telemetry` values independently gate tools, routing, and telemetry while retaining only the I/O-free singleton teardown handler.
+Rendered `context_preservation`, `activity_tracking`, and `context_telemetry` values independently gate working-context tools and routing, tracking handlers, and context measurements. Disabling the reporter itself leaves the extension inert.
 
 ## Exception containment
 
@@ -111,11 +113,13 @@ Typed registration, persistence, transport, protocol, and config failures remain
 
 History and working-context tools preserve loopback hostname semantics, authenticate requests, map parameters, and return typed results.
 
+Only context requests with telemetry enabled carry `X-Quill-Pi-Session` from Pi’s current session and `X-Quill-Pi-Host` from the normalized hostname. The Rust listener measures successful responses.
+
 ## Tool time budgets
 
 Execute and fetch tools outlive the 1500 ms lifecycle budget: execute waits its requested server timeout plus a margin, capped at the schema maximum; fetch waits for the remote hop; history and local context reads get 10 s.
 
-Pi's abort signal still cancels a long budget immediately, and a timeout, a `403` feature gate, and an unreachable Quill produce distinct bounded messages under the same `quill_unavailable` error type. A non-2xx whose body carries a string `error` surfaces that reason with the status, whitespace-collapsed and capped under 350 characters; a non-JSON body falls back to the unavailable message.
+Pi's abort signal still cancels a long budget immediately, and a timeout, a `403` feature gate, and an unreachable Quill produce distinct bounded messages under the same `quill_unavailable` error type. After a failed Quill fetch, Pi can retry the same URL natively once in that session. The extension keeps only the last 32 pending retry keys as hashes in memory. A non-2xx whose body carries a string `error` surfaces that reason with the status, whitespace-collapsed and capped under 350 characters; a non-JSON body falls back to the unavailable message.
 
 ## Bounded History Results
 
@@ -133,21 +137,25 @@ Pi telemetry has one canonical tool pair and settled root/child stop semantics.
 
 Every authenticated telemetry request carries the managed reporter's normalized host, process instance, and exact generation headers and uses Codex's exact local timeout value.
 
-## Context router parity
+## Selective Pi fetch routing
 
-Pi applies the canonical context-router cases that fit Pi tool names, including `fetch_content`, raw fetch denial, API/page guidance, fetch-to-file taint, reader boundaries, session isolation, and the 256-path cap.
+Pi redirects plain public HTTP(S) text fetches and simple `curl` or `wget` stdout dumps only when Quill fetch and search are active.
+
+Authenticated, raw, answer, extraction, media, GitHub, PDF, local, mixed, and otherwise specialized requests pass through. File downloads and subsequent reads are unrestricted and create no path markers. A failed Quill fetch permits one native retry for that URL in the same session. Only the last 32 outstanding retry hashes are retained.
 
 ## Ready URL rewrites
 
-Every blocked URL has a nonempty reason with an exact `quill_fetch_and_index(url=...)` call; `fetch_content` preserves its single `url` or every entry in `urls`.
+Every blocked URL has a nonempty reason with an exact `quill_fetch_and_index(url=...)` call and no generated shell command. `fetch_content` preserves its single `url` or every entry in `urls`.
 
 ## Routing feature gate
 
-Rendering context preservation off registers no tools or routing handler and emits no routing telemetry, even when context telemetry stays on.
+Rendering context preservation off keeps only the root history tool, registers no router, and emits no routing telemetry even when context telemetry stays on.
 
 ## Routing telemetry
 
-Routing denials post provider `pi`, category `routing`, and zero values for every routing token estimate; disabling context telemetry leaves routing active without posts.
+Routing denials post provider `pi`, category `routing`, a fixed reason, byte counts, and zero values for every routing token estimate.
+
+URLs, commands, working directories, and rendered guidance stay out of the event. Disabling context telemetry leaves routing active without posts or context identity headers.
 
 ## Routing telemetry containment
 
@@ -165,6 +173,8 @@ It reports aggregate statistics only, cleans every temporary artifact, and never
 
 ## Real Pi session
 
-The installed Pi loads the extension, flushes a `quill-tracking` custom entry with the native JSONL, pushes matching tracking/runtime envelopes, and calls `quill_context_stats` in an isolated persisted session.
+The installed Pi loads the extension, flushes a `quill-tracking` custom entry with the native JSONL, pushes matching tracking/runtime envelopes, and calls `quill_search_context` in an isolated persisted session.
 
-The binary must meet the same 0.84.0 floor the desktop integration enforces. The session itself is the loader-compatibility proof; the version is echoed in the result line, not pinned exactly. The persisted file also carries a `tool_span` naming the probe tool call, proving the real loader's `tool_execution_start`/`tool_execution_end` payloads match the span contract.
+The request session header matches the persisted session ID. For a shared global `AGENTS.md`, the model receives Pi and user guidance without the paired Codex and Claude managed sections, and the file retains its original bytes.
+
+`npm test` includes the Pi suite. The loader requires Pi 0.84.0 or newer and skips only when Pi is absent locally and `QUILL_PI_BIN` is unset. Linux CI pins `@earendil-works/pi-coding-agent@1.11.0` and requires the loader. The persisted file also carries a `tool_span` naming the probe tool call, proving the real loader's `tool_execution_start`/`tool_execution_end` payloads match the span contract.

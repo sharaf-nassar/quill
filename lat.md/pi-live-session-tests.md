@@ -12,7 +12,9 @@ Pushed starts create normalized Pi live keys, replacement starts remove the prio
 
 ## Push Continuity
 
-Startup or reload of the same stable id preserves its original start while advancing activity and ignores a shutdown older than the continued session.
+Startup or reload of the same stable id preserves its original start and existing transcript fold while advancing activity.
+
+A superseding process does not discard the model, accumulated tokens, or structural lineage already folded for that file. If an end removed the fold, a later resume reads the transcript from byte zero so an old offset cannot hide the model, tokens, or lineage or make the total start from the next appended turn.
 
 ## Push Crash Eviction
 
@@ -42,7 +44,7 @@ Only protocol-2 lifecycle shapes are accepted; reporter, build, and capability g
 
 One SQLite transaction returns `applied`, `duplicate`, `stale`, or `unknown_session` for each validated event.
 
-Only committed `applied` events mutate `LiveTracker`; newer process starts supersede older instances, while stale process ends and reconciliation cannot reopen or remove the replacement.
+Only committed `applied` wire events mutate `LiveTracker`; newer process starts supersede older instances, while stale process ends and reconciliation cannot reopen or remove the replacement.
 
 Durable open rows load as recovering after restart or tracking re-enable. Recently closed rows load only inside the shared idle window, preserving their host, session id, and close instant for tombstone seeding. Same-process lifecycle evidence can prove an open row live; a mismatched process is stale and an absent or closed lifecycle returns `unknown_session`.
 
@@ -124,7 +126,9 @@ Missing parents remain independent unresolved live rows, late proof attaches the
 
 A reporter-announced end closes that Pi child occurrence: later sweeps over its still-recent transcript cannot resurrect it through either the warm tail or the cold header path.
 
-A restarted tracker reaches the same answer from durable closed lifecycle rows — seeding drops a child its startup sweep already re-folded while that child claims no process — and only a new `session_start` for the same identity reopens folding, carrying its role with it.
+When the reporter persisted `session_shutdown` but lost its wire delivery, [[src-tauri/src/live_tracker.rs#LiveTracker#reconcile_pi_closed_occurrences]] projects the recently closed rows committed by retained reconciliation. It removes the stale child from the live rail and leaves a tombstone. A closure snapshot cannot remove a superseding process or a later sequence in the same process, even when the old end and the reload start share a timestamp. The watcher reads these rows on the retained worker so database reads do not block transcript folding.
+
+A restarted tracker reaches the same answer from durable closed lifecycle rows — seeding drops a child its startup sweep already re-folded while that child claims no process. A newer `session_start` for the same identity reopens folding and restores the transcript's model, cumulative usage, and role.
 
 ## Depth 64 Cycle And Cross-Host Rejection
 

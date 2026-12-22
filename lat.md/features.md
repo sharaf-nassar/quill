@@ -270,7 +270,7 @@ Every watcher recovery pass and the Session Search window sync transcripts using
 
 The sweep remembers each source under its canonical source key, so a transcript whose identity never resolves is skipped until its bytes change instead of re-extracting the corpus every pass. Metadata failures remain uncached for retry.
 
-Incomplete discovery preserves indexed data. Hook endpoints can also ingest updates; Pi indexes only user and assistant messages, while Claude and Codex retain intentional provider-native search roles. Tool calls add code_changes, commands_run, tool_details, and files_modified metadata; Pi tool results attach as bounded output instead of standalone messages. Parent and child chains keep distinct provider-native identities, so result context resolves the exact retained transcript without crossing providers or choosing an ambiguous source.
+Incomplete discovery preserves indexed data. Hook endpoints can also ingest updates. Pi indexes user, assistant and `custom_message` entries. It keeps text from mixed text and image blocks, including messages hidden by Pi's `display` flag. Tool results attach to calls as bounded output. Only confirmed successful writes and edits add changed lines or modified files. Failed and unconfirmed attempts remain searchable as tool details. Parent and child chains keep distinct provider-native identities, so result context resolves the exact retained transcript without crossing providers or choosing an ambiguous source.
 
 ### Search Interface
 
@@ -290,7 +290,7 @@ Quill preserves large transient context as searchable refs so assistants can kee
 
 Context preservation is controlled by a global default-off setting in Quill.
 
-The [[features#Settings Window]] exposes a `Context` tab backed by `context_preservation.enabled` in the settings table. Claude Code and Codex receive local context scripts, MCP tools, templates, and hooks. Pi receives its seven context tools, history tool, and equivalent routing behavior through its managed extension. Disabling redeploys each base integration while preserving historical context stores and analytics rows. Toggle sync runs when an enabled provider home exists, even if its CLI is temporarily unavailable, so disable cleanup can still remove local feature assets.
+The [[features#Settings Window]] exposes a `Context` tab backed by `context_preservation.enabled` in the settings table. Claude Code and Codex receive local context scripts, MCP tools, templates, and hooks. Pi keeps root history search enabled independently. Preservation adds four context tools and selective fetch routing. The desktop Context settings read store counts with [[src-tauri/src/lib.rs#get_context_store_stats]] and require confirmation to delete a source or the store contents with [[src-tauri/src/lib.rs#purge_context_store]]. Invalid source references never request a full purge. Disabling redeploys each base integration while preserving historical context stores and analytics rows. Toggle sync runs when an enabled provider home exists, even if its CLI is temporarily unavailable, so disable cleanup can still remove local feature assets.
 
 ### Context MCP Tools
 
@@ -304,11 +304,11 @@ Large execution and batch outputs are stored as `source:N` and `chunk:N` refs. R
 
 ### Routing Hooks
 
-Provider hooks steer high-volume operations toward Quill context tools before they flood the active transcript and track fetched-to-disk paths so the fetch-then-read bypass is closed.
+Claude Code and Codex hooks track downloaded files. Pi redirects selected text fetches without tracking paths or blocking later reads.
 
 `src-tauri/claude-integration/scripts/context-router.cjs` is the shared bundled router deployed to both Claude and Codex. It blocks raw WebFetch or noisy `curl`/`wget` dumps, nudges broad Bash, Read, Grep, build, and test output toward `quill_*` MCP tools, and surfaces `mcp__quill__quill_execute` as the right alternative for `curl ... | jq` workflows (the previous deny message implicitly invited the workaround by suggesting `curl -sS -o path` as the only mitigation).
 
-The bundled Pi adapter in `src-tauri/pi-integration/quill.ts` applies the same fetch policy to Pi's default `fetch_content` tool and retained fetch aliases. It preserves the tool's single `url` or each string in `urls` when building ready-to-paste `quill_fetch_and_index` guidance.
+Pi redirects plain public text fetches and simple `curl` or `wget` stdout dumps only when both `quill_fetch_and_index` and `quill_search_context` are active. A failed Quill fetch allows one native retry for the same URL in that session. Media, PDF, GitHub, authenticated, raw and answer-mode requests stay native. The shell and marker rules below apply to Claude Code and Codex.
 
 When the router denies a raw `curl`/`wget`, it parses the command line via the `extractFetchUrls` helper in `src-tauri/claude-integration/scripts/context-router.cjs` and embeds the first 1–2 distinct URLs into a ready-to-paste tool call inside the deny reason: `mcp__quill__quill_execute(command="curl -sS <URL> | jq .")` for API-shaped URLs (`/api/`, `.json`, `format=json`, or `api.` host) and `mcp__quill__quill_fetch_and_index(url=<URL>)` for HTML/docs/pages. The detection deliberately reads the heredoc-stripped command without stripping quoted args so `curl 'https://…'`, `fetch("https://…")`, and `requests.get("https://…")` all surface; the extractor trims at the first embedded quote, balances trailing `)`, and strips control whitespace (`\r`/`\n`/`\t`) so an attacker-authored URL with a literal newline cannot inject a fake instruction line into the prose deny message. The `looksLikeApiJson` heuristic bails out on binary-artifact extensions (`.tar.gz`, `.zip`, `.pdf`, images, fonts, media, `.wasm`, `.exe`, `.whl`, etc.) before the `api.` host check so binary downloads on `api.*` hosts route to `quill_fetch_and_index` instead of a `jq` pipeline that would mangle them. The previous generic deny gave the model the right tool names but not a copy-paste replacement; a 30-day audit showed only 0.7% of denied sessions ever followed up with a `quill_*` MCP call, so the actionable deny is the smallest change that closes that gap without adding new HTTP infrastructure.
 
@@ -323,6 +323,8 @@ Per-session marker files under `~/.config/quill/context/markers/` keep guidance 
 ### Context Savings Telemetry
 
 Context savings telemetry forwards compact measurements to Quill without copying large context into the main analytics database.
+
+For Pi, the extension supplies bounded session and host headers only when telemetry is enabled. [[src-tauri/src/context_store.rs#measured_json]] checks the saved flag and records successful fetch, execution, search and source responses with byte counts, references and approximate tokens. It does not copy commands, URLs or content into analytics. Routing denials remain separate zero-savings events.
 
 The MCP tools and routing hook send best-effort batches to `/api/v1/context-savings/events` through `context-telemetry.cjs` or the Python telemetry helper in [[src-tauri/claude-integration/mcp/tools/context.py]]. Events record exact bytes when available, refs such as `source:N`, and approximate token estimates using `ceil(bytes / 4)`. The local MCP context database remains the source of large stored content. The `feature.context_telemetry.enabled` flag (see [[features#Settings Window#Integration Features]]) gates whether `context-telemetry.cjs` is deployed at all; the router fails open when it is absent so context preservation keeps working without telemetry side effects.
 

@@ -355,6 +355,9 @@ fn startup_refresh_unlocked(
     let mut statuses = detect_all_with_storage(&storage)?;
     if should_repair_enabled_providers {
         repair_enabled_providers(app, &storage, &mut statuses);
+        if let Err(error) = pi::retire_obsolete_files() {
+            log::warn!("Pi cleanup will retry on the next refresh: {error}");
+        }
         retire_continuity(&storage)?;
     }
     save_statuses(&storage, &statuses)?;

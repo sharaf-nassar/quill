@@ -205,15 +205,18 @@ is logged out, run `claude /login`; Quill never refreshes the token itself.
 
 ### Enabling context preservation (optional)
 
-Open the Tools workspace (⌘M / Ctrl+M, or the settings key in the widget titlebar) and toggle **Working Context Preservation** in **Settings → Context**. For Claude Code and Codex, enabling installs the context MCP tool, routing hooks, and capture scripts. Pi receives the core history and context tools plus equivalent routing policy through its managed extension. Disabling redeploys the base integrations and removes context assets while preserving historical context stores and analytics rows. The widget's **Context** view then reports what the store kept out of the transcript, what came back, and what routing cost.
+Open the Tools workspace (⌘M / Ctrl+M, or the settings key in the widget titlebar) and toggle **Working Context Preservation** in **Settings → Context**. For Claude Code and Codex, enabling installs the context MCP tool, routing hooks, and capture scripts. Pi keeps history search available independently. Enabling preservation adds four tools and starts the loopback context server without restarting Quill. Run `/reload` in open Pi sessions after changes. Disabling preservation stops that server and keeps historical data. Settings shows store counts and lets you delete one source or clear the store after confirmation. The widget's **Context** view then reports what the store kept out of the transcript, what came back, and what routing cost.
 
 ### Pi integration
 
 Enable Pi under **Settings → Integrations**. Quill indexes Pi transcripts for
 Session Search, follows live sessions, and ingests usage watcher-side from
 `AssistantMessage` transcript entries, preserving each recorded upstream model.
-It also registers `quill_` history and
-working-context tools through Pi's extension API and Quill's local HTTP API.
+Quill manages `extensions/quill.ts` and a marked block in `AGENTS.md` under
+`$PI_CODING_AGENT_DIR` (default `~/.pi/agent`). Root sessions get history
+search and optional context tools. Configured child agents track activity only.
+When direct Claude or Codex credentials fail, Quill can ask the enabled Pi CLI
+for a short-lived OAuth token for usage checks or a requested Claude reset.
 Pi does not use MCP or external hook commands, and it has no LIMITS row.
 
 ## Local data collection
@@ -224,8 +227,8 @@ Quill's authenticated local server listens on port `19876` by default
 - **Claude Code and Codex** — token, tool, hook, and lifecycle telemetry through
   managed local scripts; transcripts remain the retained source for search and
   model analytics
-- **Pi** — session lifecycle and usage through its managed extension, with
-  transcript indexing for search and model evidence
+- **Pi**: live lifecycle through the managed extension, with transcript
+  indexing for search and model usage including summaries and cache warming
 - **MiniMax** — plan limits only; it has no transcript integration
 
 Enabling Claude Code or Codex deploys the required scripts and MCP files under
@@ -413,7 +416,7 @@ from the widget titlebar's settings key or the ⌘M / Ctrl+M accelerator.
 ### Token tracking
 
 - Claude Code and Codex hook telemetry uses the authenticated local HTTP server for per-turn input/output/cache token counts
-- Pi usage is ingested watcher-side from `AssistantMessage` transcript entries
+- Pi usage is ingested watcher-side from `AssistantMessage` transcript entries, summaries, and standalone usage records. Copied fork history stays searchable without counting verified inherited work twice.
 - Pi usage retains the recorded upstream provider and model; Quill does not assign Pi costs
 - Feeds the Usage view's provider chart, the readout sparklines, and the In / Out / Cache footer
 
@@ -434,8 +437,8 @@ from the widget titlebar's settings key or the ⌘M / Ctrl+M accelerator.
 
 - Optional, default-off feature toggled from **Settings → Context** — keeps large transient context (web pages, file reads, command output, search results) out of the LLM transcript by routing it through a local searchable store
 - **Claude Code and Codex tools** — MCP installs `quill_index_context`, `quill_search_context`, `quill_get_context_source`, `quill_execute`, `quill_execute_file`, `quill_batch_execute`, `quill_fetch_and_index`, `quill_purge_context`, and `quill_context_stats`. Claude Code and Codex receive `quill_execute_file` and `quill_batch_execute` through MCP; Pi does not register those two tools
-- **Pi tools** — Pi registers `quill_index_context`, `quill_fetch_and_index`, `quill_execute`, `quill_search_context`, `quill_get_context_source`, `quill_context_stats`, and `quill_purge_context`, plus `quill_search_history`, through its managed extension and local HTTP APIs
-- **Routing integrations** — Claude Code and Codex hooks block raw `WebFetch` and noisy `curl`/`wget` dumps and nudge broad output toward `quill_*` tools. Pi applies the same policy inside its managed extension
+- **Pi tools**: Pi registers `quill_search_history` in root sessions. Context preservation adds `quill_execute`, `quill_fetch_and_index`, `quill_search_context`, and `quill_get_context_source`.
+- **Routing**: Claude Code and Codex use routing hooks. Pi directs ordinary text fetches and noisy network dumps to available context tools. Specialized requests such as PDFs, video, GitHub repositories and authenticated fetches stay native. Downloaded files remain readable.
 - **Telemetry** — when its local-only sub-toggle is enabled, preservation and routing events report compact byte/token estimates to the widget's Context view; large content stays in the context store and never enters the analytics database
 - Toggling the feature deploys or removes each provider's context assets; historical context stores and analytics rows are preserved on disable
 - Available for Claude Code and Codex through MCP and hooks, and for Pi through its managed extension

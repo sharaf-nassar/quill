@@ -2514,6 +2514,21 @@ const fixtures: Record<string, FixtureHandler> = {
   get_indicator_primary_provider: () => "claude",
   get_context_preservation_status: () => contextPreservation,
   set_context_preservation_enabled: () => contextPreservation,
+  get_context_store_stats: () => ({
+    sources: 0,
+    chunks: 0,
+    indexedBytes: 0,
+    executions: 0,
+    fetchCacheEntries: 0,
+  }),
+  purge_context_store: (args) => {
+    if (args?.confirm !== true) throw new Error("Confirm deletion of working context first.");
+    if (args.sourceRef === "all") return;
+    if (typeof args.sourceRef !== "string" || !/^source:[1-9][0-9]*$/.test(args.sourceRef)) {
+      throw new Error("Enter a valid source reference, such as source:42.");
+    }
+    throw new Error("Context source not found.");
+  },
   get_integration_features: () => marketingScreenshotMode()
     ? { ...integrationFeatures, brevity: true }
     : integrationFeatures,

@@ -36,7 +36,7 @@ Pi 0.84.0 and newer pass detection, while older, unknown, and malformed versions
 
 ## Transactional Round Trip
 
-Install and uninstall preserve existing AGENTS.md bytes and unrelated Pi extensions while removing every Quill-owned lifecycle and extension-log artifact. Spool files remain under retirement sequencing rather than provider uninstall.
+Install and uninstall preserve existing AGENTS.md bytes, including foreign provider sections in a shared instruction file, and leave unrelated Pi extensions alone. Only Quill’s known lifecycle files and extension log are removed.
 
 ## Transactional repair rollback
 
@@ -44,19 +44,23 @@ A repair failure after config, extension bytes, and database gates change restor
 
 ## Crash Recovery
 
-The next guarded mutation restores extension and instruction bytes left half-written by an interrupted Pi transaction.
+The next guarded mutation restores extension, instruction, and state bytes left half-written by an interrupted Pi transaction before reading the saved state.
+
+The listener gate follows the context preservation flag in the restored owned payload. A directory that replaces a captured file blocks recovery without deleting its contents.
 
 ## Semantic Verification
 
-Verification rejects a stale stamp, changed extension payload, missing managed instruction block, unexpected marked extension, or invalid state file.
+Verification rejects a stale stamp, changed extension payload, missing managed instruction block, or invalid state file. Malformed state also blocks install and uninstall without falling back to other Pi paths.
 
 ## Upgrade In Place
 
 Startup repair detects an old deployment stamp and replaces its owned Pi extension with the current production payload without user action.
 
+For manual upgrade verification, start with the previous extension and instruction template in an isolated profile. Check both preservation settings. Repair must replace the old instructions, preserve the shared file and its symlink, and leave the matching listener state. Restarting with the same bundle must leave the deployment stamp and payload untouched.
+
 ## Owned File Boundaries
 
-Repair removes only structurally marked Quill extensions and refuses to overwrite a user-owned `quill.ts` file.
+Only `<Pi config>/extensions/quill.ts` with the exact first-line Quill header can be replaced or removed. Siblings, nested files, symlinks, lookalike markers, and directories occupying known file paths never authorize deletion of their contents.
 
 ## Writable Extension Directory
 
@@ -64,7 +68,7 @@ Detection reports a typed error when Pi's extension directory cannot accept mana
 
 ## Packaged Assets
 
-Tauri's resource manifest includes the Pi bundle and its required extension source exists at build time.
+Tauri's resource manifest lists exactly `pi-integration/quill.ts` and `pi-integration/agents-md-section.md`; both exist at build time and retain the `pi-integration/` resource prefix.
 
 ## Manager Wiring
 
@@ -76,7 +80,9 @@ Saved enablement cannot hide a fresh version, path, or writability error reporte
 
 ## Context HTTP Setting
 
-Install enables the setting-gated loopback context listener, uninstall persists it false, and both changes share the recoverable deployment transaction.
+An installed Pi extension enables the setting-gated loopback context listener only with context preservation enabled.
+
+Turning the feature off or uninstalling persists the listener setting false; toggling context preservation does not disable Pi reporter ingestion. These settings share the recoverable deployment transaction.
 
 ## Disable status
 
@@ -85,5 +91,7 @@ Disable immediately gates lifecycle ingestion and removes Quill-owned files with
 ## Feature-gated Payload
 
 Deployment renders Pi's context preservation, activity tracking, and context telemetry flags into `quill.ts`; changing any flag invalidates the payload stamp until reinstall.
+
+The Pi instruction block always names `quill_search_history` and adds the four working-context tools only when context preservation is enabled.
 
 The payload is formatter-owned, so rendering and bundle verification locate the `const FEATURES` declaration by its bounds and always emit the one-line form: a rewrapped declaration still deploys instead of failing closed and stranding the previously installed extension.

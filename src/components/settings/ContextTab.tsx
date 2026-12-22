@@ -1,6 +1,7 @@
 import type { UseIntegrationsResult } from "../../hooks/useIntegrations";
 import type { UseIntegrationFeaturesResult } from "../../hooks/useIntegrationFeatures";
 import { useToast } from "../../hooks/useToast";
+import ContextStoreSettings from "./ContextStoreSettings";
 import SettingRow from "./SettingRow";
 import Toggle from "./Toggle";
 
@@ -15,7 +16,7 @@ function ContextTab({ integrations, features }: ContextTabProps) {
     contextPreservation,
     contextPreservationInFlight,
     setContextPreservationEnabled,
-    hasEnabledProvider,
+    statuses,
     loading,
   } = integrations;
 
@@ -34,6 +35,9 @@ function ContextTab({ integrations, features }: ContextTabProps) {
     !contextPreservation.enabled || features.saving || features.loading;
 
   const brevityEnabled = features.features.brevity;
+  const canDeployBrevity = statuses.some(({ enabled, provider }) =>
+    enabled && (provider === "claude" || provider === "codex"),
+  );
 
   return (
     <div className="settings-panel">
@@ -94,26 +98,27 @@ function ContextTab({ integrations, features }: ContextTabProps) {
       />
       <div className="settings-prose">
         <p>
-          Claude Code and Codex receive context-routing hooks plus the <code>quill_*</code> MCP
-          tools. Pi receives the equivalent history, context, and routing behavior through its
-          managed extension. MiniMax is excluded.
+          Claude Code and Codex receive context-routing hooks and <code>quill_*</code> MCP tools.
+          Pi's managed extension routes ordinary text fetches and noisy network output to Quill.
+          Run <code>/reload</code> in open Pi sessions after changing context settings. MiniMax is excluded.
         </p>
         <p>
-          Routing blocks raw WebFetch and noisy <code>curl</code>/<code>wget</code> dumps and nudges
-          broad command, read, search, build, and test output toward bounded Quill tools. Large
-          outputs become <code>source:N</code> and <code>chunk:N</code> refs for focused retrieval.
+          Stored outputs use <code>source:N</code> and <code>chunk:N</code> references so you can
+          retrieve just the parts you need.
         </p>
         <p>
-          Disabling redeploys each base integration without context assets. Historical stores and
-          savings remain available in the widget's Context view.
+          Disabling removes context assets from the integrations. Stored context remains on disk,
+          and the widget's Context view keeps its historical savings data.
         </p>
       </div>
+
+      <ContextStoreSettings />
 
       <div className="settings-section-header">Brevity profile</div>
       <SettingRow
         label="Brevity profile"
         description={
-          hasEnabledProvider
+          canDeployBrevity
             ? "Tells the assistant to compress prose responses (drop articles, hedging, filler) while preserving code, paths, URLs, commands, and other structural content verbatim."
             : "Enable Claude Code or Codex first. The brevity block is written into the enabled provider's managed agent file."
         }
@@ -122,7 +127,7 @@ function ContextTab({ integrations, features }: ContextTabProps) {
             tone={
               features.saving
                 ? "busy"
-                : !hasEnabledProvider
+                : !canDeployBrevity
                   ? "na"
                   : brevityEnabled
                     ? "on"
@@ -131,14 +136,14 @@ function ContextTab({ integrations, features }: ContextTabProps) {
             label={
               features.saving
                 ? "..."
-                : !hasEnabledProvider
+                : !canDeployBrevity
                   ? "—"
                   : brevityEnabled
                     ? "ON"
                     : "OFF"
             }
             pressed={brevityEnabled}
-            disabled={features.saving || features.loading || !hasEnabledProvider}
+            disabled={loading || features.saving || features.loading || !canDeployBrevity}
             onClick={() => {
               void features
                 .setBrevity(!brevityEnabled)

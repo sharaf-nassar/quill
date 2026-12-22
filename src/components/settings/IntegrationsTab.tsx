@@ -24,7 +24,7 @@ interface IntegrationsTabProps {
 
 interface PendingProviderAction {
   provider: IntegrationProvider;
-  nextEnabled: boolean;
+  kind: "enable" | "repair" | "disable";
 }
 
 const DEFAULT_CPA_URL = "http://127.0.0.1:8317";
@@ -336,46 +336,35 @@ function integrationToggleState(
   return { tone: "off", label: "OFF", disabled: false };
 }
 
+function providerActionLabel({ provider, kind }: PendingProviderAction) {
+  const verb = kind === "repair" ? "Repair" : kind === "enable" ? "Enable" : "Disable";
+  return `${verb} ${providerLabel(provider)}`;
+}
+
 function providerActionCopy(action: PendingProviderAction) {
   const label = providerLabel(action.provider);
-  if (action.nextEnabled) {
-    if (action.provider === "mini_max") {
-      return {
-        title: `Enable ${label}?`,
-        description:
-          "Enter your MiniMax API key to track subscription usage. Your key is stored locally and never sent anywhere except the MiniMax API.",
-        confirmLabel: `Enable ${label}`,
-        destructive: false,
-        needsApiKey: true,
-      };
-    }
-    if (action.provider === "pi") {
-      return {
-        title: `Enable ${label}?`,
-        description:
-          "Quill will install quill.ts in Pi's extensions directory and write the local server URL, context URL, hostname, and authentication secret to ~/.config/quill/config.json. Quill repairs both files automatically. A running Pi process loads updates after /reload.",
-        confirmLabel: `Enable ${label}`,
-        destructive: false,
-        needsApiKey: false,
-      };
-    }
-    return {
-      title: `Enable ${label}?`,
-      description: `Quill will install its ${label} integration assets, including hooks, commands, MCP configuration, and managed instruction blocks.`,
-      confirmLabel: `Enable ${label}`,
-      destructive: false,
-      needsApiKey: false,
-    };
+  const confirmLabel = providerActionLabel(action);
+  const disabling = action.kind === "disable";
+  let description: string;
+  if (action.provider === "pi") {
+    description = disabling
+      ? "Quill will remove its extension, managed AGENTS.md block, setup state, and extension log. Pi tracking and the OAuth fallback for limits and Claude resets will stop. Your Pi sign-ins, sessions, other extensions and instructions, and indexed Quill history stay intact. Run /reload in open Pi sessions to unload the extension and instructions."
+      : "Quill installs the executable extensions/quill.ts and a managed block in AGENTS.md under ~/.pi/agent (or $PI_CODING_AGENT_DIR). Quill repairs and updates its managed files automatically. It writes the local server and context URLs, hostname, and local authentication secret to ~/.config/quill/config.json. If a direct Claude or Codex limits check fails, Quill may ask Pi for a short-lived OAuth token and send it to Anthropic or OpenAI to check those limits. This fallback also applies to Claude resets you request. Pi sign-in is not required for setup. Run /reload in open Pi sessions to apply the changes.";
+  } else if (action.provider === "mini_max") {
+    description = disabling
+      ? "Quill will remove your stored MiniMax API key and stop tracking subscription usage. Historical data stays in the app."
+      : "Enter your MiniMax API key to track subscription usage. Your key is stored locally and never sent anywhere except the MiniMax API.";
+  } else if (disabling) {
+    description = `Quill will remove every ${label} integration asset it installed, including hooks, commands, MCP entries, and managed instruction blocks. Historical Quill data stays in the app.`;
+  } else {
+    description = `Quill will ${action.kind === "repair" ? "reinstall" : "install"} its ${label} integration assets, including hooks, commands, MCP configuration, and managed instruction blocks.`;
   }
   return {
-    title: `Disable ${label}?`,
-    description:
-      action.provider === "mini_max"
-        ? "Quill will remove your stored MiniMax API key and stop tracking subscription usage. Historical data stays in the app."
-        : `Quill will remove every ${label} integration asset it installed, including hooks, commands, MCP entries, and managed instruction blocks. Historical Quill data stays in the app.`,
-    confirmLabel: `Disable ${label}`,
-    destructive: true,
-    needsApiKey: false,
+    title: `${confirmLabel}?`,
+    description,
+    confirmLabel,
+    destructive: disabling,
+    needsApiKey: action.provider === "mini_max" && !disabling,
   };
 }
 
@@ -411,24 +400,22 @@ function IntegrationsTab({ integrations, features }: IntegrationsTabProps) {
   const minimax = statuses.find((s) => s.provider === "mini_max");
 
   const handleConfirm = async () => {
-    if (!pending) return;
-    const { provider, nextEnabled } = pending;
+    if (!pending || inFlightProviders.has(pending.provider)) return;
+    const { provider, kind } = pending;
     try {
-      if (nextEnabled) {
+      if (kind === "disable") {
+        await disableProvider(provider);
+      } else {
         await enableProvider(
           provider,
           provider === "mini_max" ? apiKeyInput : undefined,
         );
-      } else {
-        await disableProvider(provider);
       }
       setPending(null);
       setApiKeyInput("");
+      if (provider === "pi") toast("info", "Run /reload in open Pi sessions to apply the changes.");
     } catch (err) {
-      toast(
-        "error",
-        `${nextEnabled ? "Enable" : "Disable"} failed for ${providerLabel(provider)}: ${String(err)}`,
-      );
+      toast("error", `${providerActionLabel(pending)} failed: ${String(err)}`);
     }
   };
 
@@ -528,8 +515,11 @@ function IntegrationsTab({ integrations, features }: IntegrationsTabProps) {
         <div className="settings-empty settings-empty--error">{error}</div>
       ) : (
         statuses.map((status) => {
-          const busy = inFlightProviders.has(status.provider);
-          const actionError = providerActionErrors[status.provider];
+          const { provider } = status;
+          const label = providerLabel(provider);
+          const busy = inFlightProviders.has(provider);
+          const actionError = providerActionErrors[provider];
+          const needsRepair = status.enabled && status.setupState === "error";
           const state =
             actionError && !busy
               ? { tone: "error" as const, label: "RETRY", disabled: false }
@@ -540,8 +530,8 @@ function IntegrationsTab({ integrations, features }: IntegrationsTabProps) {
               <span className="settings-empty--error" role="alert">
                 {actionError}
               </span>
-            ) : state.tone === "error"
-              ? status.lastError ?? "Integration setup failed; click to retry."
+            ) : status.setupState === "error"
+              ? status.lastError ?? "Integration setup failed."
               : state.tone === "na" && attempts.length > 0
               ? `CLI not found. Checked: ${attempts.slice(0, 3).join(", ")}${attempts.length > 3 ? " …" : ""}`
               : state.tone === "on"
@@ -553,18 +543,35 @@ function IntegrationsTab({ integrations, features }: IntegrationsTabProps) {
                     : "Provider CLI detected; Quill integration disabled or not configured.";
           return (
             <SettingRow
-              key={status.provider}
+              key={provider}
               label={
-                <span className="settings-provider-name" data-provider={status.provider}>
-                  {providerLabel(status.provider)}
+                <span className="settings-provider-name" data-provider={provider}>
+                  {label}
                 </span>
               }
-              description={
+              description={description}
+              control={needsRepair ? (
                 <>
-                  {description}
+                  <button
+                    type="button"
+                    className="settings-button"
+                    disabled={busy}
+                    aria-label={`Retry setup for ${label}`}
+                    onClick={() => setPending({ provider, kind: "repair" })}
+                  >
+                    Retry setup
+                  </button>
+                  <button
+                    type="button"
+                    className="settings-button"
+                    disabled={busy}
+                    aria-label={`Disable ${label}`}
+                    onClick={() => setPending({ provider, kind: "disable" })}
+                  >
+                    Disable
+                  </button>
                 </>
-              }
-              control={
+              ) : (
                 <Toggle
                   tone={state.tone}
                   label={state.label}
@@ -572,17 +579,12 @@ function IntegrationsTab({ integrations, features }: IntegrationsTabProps) {
                   disabled={state.disabled}
                   ariaLabel={
                     actionError
-                      ? `Retry ${status.enabled ? "disabling" : "enabling"} ${providerLabel(status.provider)}`
+                      ? `Retry ${status.enabled ? "disabling" : "enabling"} ${label}`
                       : undefined
                   }
-                  onClick={() =>
-                    setPending({
-                      provider: status.provider,
-                      nextEnabled: !status.enabled,
-                    })
-                  }
+                  onClick={() => setPending({ provider, kind: status.enabled ? "disable" : "enable" })}
                 />
-              }
+              )}
             />
           );
         })

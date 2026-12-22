@@ -4,7 +4,7 @@ lat:
 ---
 # Pi Model Usage Test Specs
 
-Pi usage tests pin persisted-session reconciliation, canonical ownership, and the forward-only analytics schema cut-overs through migration 48.
+Pi usage tests pin persisted-session reconciliation, canonical ownership, and the forward-only analytics schema cut-overs through migration 54.
 
 ## Analytics Capture Migration
 
@@ -128,7 +128,7 @@ cp /absolute/path/to/usage.db.schema-45.backup /absolute/path/to/usage.db
 sqlite3 /absolute/path/to/usage.db 'PRAGMA quick_check; SELECT MAX(version) FROM schema_version;'
 ```
 
-Expected output is `ok` and `45`; restarting Quill reapplies migrations 46-48 and retains the verified schema-45 backup.
+Expected output is `ok` and `45`; restarting Quill reapplies migrations 46-54 and retains the verified schema-45 backup.
 
 ## Persisted Source Atomic Replacement
 
@@ -147,3 +147,15 @@ Pi's fork and clone copy the parent's entries, `quill-tracking` included, under 
 [[src-tauri/src/transcript_analytics.rs#build_pi_persisted_evidence]] skips entries whose `session_id` is not the header's, counting them as conflicting-identity diagnostics, and derives receipts and lifecycle from the child's own entries only. A host or provider mismatch remains a hard identity failure.
 
 A file whose tracking cannot decode still fails, but as a content-deterministic failure: the registry records its fingerprint, so the next pass classifies the unchanged file as an unchanged failure instead of re-reading and re-logging it every sweep.
+
+## Forked Session Usage And Upgrade Replay
+
+Migration 54 clears only unsuppressed Pi transcript freshness fields. The retained worker replays newest sources first, preserving last-good evidence until a replacement commits.
+
+A successful source regains its fingerprint in the replacement transaction. Another source's failure cannot rearm the completed corpus.
+
+Pi's `createBranchedSession` and `forkFrom` rewrite the header but preserve native entry IDs and times. Branching can skip records and re-chain `parentId`. [[src-tauri/src/storage/pi_forks.rs#reconcile]] therefore compares exact rows within a normalized host, without relying on paths, ordinals, branch pointers or a reporter. Usage must match the native ID, millisecond, observation kind, model, token dimensions, cost fields, compaction and outcome evidence. Tool actions also match the call key, tool, summary, file and stored input; skill loads match the entry, timestamp, tool, skill and location. A match needs a native eight-hex ID, evidence predating the later header, or matches on two distinct entries. A shared short ID alone never qualifies. The earlier header wins, with canonical source key breaking ties. A lone copy retains the work, and losing an owner rearms its dependent sources for the next scan. Search, lifecycle and runtime records remain source-local.
+
+Manual verification with isolated copies of the usage fixture: ingest in either order and replay. The shared rows contribute 2,032 tokens and three turns once. Varying an entry's time, usage, model, cost or host must preserve both observations. A child-only entry contributes normally. Standalone Pi `usage` entries (including cache warming) count as `token` observations in model hourly totals and use the existing non-turn `summary` bucket only in `token_snapshots`. Replaying an already compacted Pi hour replaces the source's contribution instead of writing another granular copy. Unknown host-only contributions and authoritative pruned model hours cannot be reconstructed from raw evidence and are preserved.
+
+For a legacy split hour, preseed a Pi host hour with a compacted prefix, leave a source snapshot suffix in that hour, and mark one of the source's model rollups `raw_pruned = 1`. Replay twice. The host rollup and suffix stay unchanged, with no new snapshots, even when another model in the same source/hour still has raw evidence. The suffix remains available to normal token cleanup, and fully reconstructable source hours still refold.

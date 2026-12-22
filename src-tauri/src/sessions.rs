@@ -13,13 +13,14 @@ use tantivy::{DateTime, Index, IndexReader, IndexWriter, TantivyDocument, Term};
 
 use crate::integrations::IntegrationProvider;
 use crate::transcript_identity::{
-    JsonlRecord, ModelSourceFastFingerprint, model_source_fast_fingerprint, parse_jsonl_records,
-    resolve_codex_native_identity,
+    JsonlRecord, ModelSourceFastFingerprint, SourceRejection, model_source_fast_fingerprint,
+    parse_jsonl_records, resolve_codex_native_identity,
 };
 
 const CLAUDE_SOURCE_ROOT_KEY: &str = "claude:projects";
 const CODEX_SOURCE_ROOT_KEY: &str = "codex:sessions";
 const PI_SOURCE_ROOT_KEY: &str = "pi:sessions";
+const PI_INDEX_VERSION: u32 = 1;
 const ROOT_DIAGNOSTIC_MAX_CHARS: usize = 240;
 /// Search role for Pi `custom_message` entries: extension-injected context
 /// that shaped the conversation without being a turn of it.
@@ -1097,6 +1098,29 @@ pub(crate) struct IndexedSource {
     pub(crate) hints: Option<SearchSourceHints>,
     #[serde(default)]
     pub(crate) canonical_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pi_index_version: Option<u32>,
+}
+
+impl IndexedSource {
+    fn is_current(
+        &self,
+        source: &DiscoveredRetainedJsonlSource,
+        fingerprint: ModelSourceFastFingerprint,
+    ) -> bool {
+        self.fingerprint == fingerprint
+            && self.canonical_path.as_ref() == Some(&source.canonical_path)
+            && (source.provider != IntegrationProvider::Pi
+                || self.pi_index_version == Some(PI_INDEX_VERSION))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SearchSourceRejection {
+    #[serde(flatten)]
+    rejection: SourceRejection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pi_index_version: Option<u32>,
 }
 
 /// Persisted beside the Tantivy segments as `index_state.json`.
@@ -1111,7 +1135,7 @@ pub struct IndexState {
     #[serde(default)]
     pub(crate) sources: HashMap<String, IndexedSource>,
     #[serde(default)]
-    pub(crate) rejections: HashMap<String, crate::transcript_identity::SourceRejection>,
+    pub(crate) rejections: HashMap<String, SearchSourceRejection>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1412,11 +1436,33 @@ impl SessionIndex {
         let display_text = truncate(&display_parts.join("\n"), 2000);
         doc.add_text(self.fields.display_text, &display_text);
 
-        doc.add_facet(
-            self.fields.project,
-            Facet::from(&format!("/{project_facet}")),
-        );
-        if let Some(cwd) = msg.cwd.as_deref().filter(|cwd| !cwd.is_empty()) {
+        let cwd = msg
+            .cwd
+            .as_deref()
+            .filter(|cwd| !cwd.is_empty() && !cwd.contains('\0'));
+        let project = if project_facet.is_empty() || project_facet.contains('\0') {
+            "unknown"
+        } else {
+            project_facet
+        };
+        let project_facet = if provider == IntegrationProvider::Pi {
+            let project = cwd
+                .filter(|cwd| Path::new(cwd).is_absolute())
+                .unwrap_or(project);
+            if Path::new(project).is_absolute()
+                && let Some(label) = Path::new(project)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+            {
+                // Retain the old basename filter without counting a second facet.
+                doc.add_text(self.fields.project_path, label);
+            }
+            Facet::from_path([project])
+        } else {
+            Facet::from(&format!("/{project}"))
+        };
+        doc.add_facet(self.fields.project, project_facet);
+        if let Some(cwd) = cwd {
             doc.add_text(self.fields.project_path, cwd);
         }
         doc.add_facet(self.fields.host, Facet::from(&format!("/{host_facet}")));
@@ -1605,11 +1651,10 @@ impl SessionIndex {
 
     /// One pass over the retained inventory: prune documents of sources that
     /// vanished from a completely enumerated root, then re-extract every
-    /// source whose mtime or size moved since it was last indexed.
+    /// source whose fingerprint or provider-specific index version changed.
     ///
-    /// Derived analytics rows are owned by retained reconciliation, so this
-    /// sweep never consults migration re-ingest markers: a schema bump on the
-    /// index directory is the one way to force a full re-extract.
+    /// Derived analytics rows are owned by retained reconciliation; this
+    /// sweep never consults analytics re-ingest markers.
     // @lat: [[data-flow#Session Indexing Pipeline]]
     fn sync_inner(&self, roots: &[ProviderSourceRoot]) -> Result<usize, String> {
         // Pruning uses only a complete inventory, never a parse failure.
@@ -1620,17 +1665,16 @@ impl SessionIndex {
                 .flat_map(|root| &root.sources)
                 .map(|source| source.source_key.as_str())
                 .collect::<HashSet<_>>();
-            state.rejections.retain(|key, rejection| {
+            state.rejections.retain(|key, checkpoint| {
                 discovered.contains(key.as_str())
                     || !roots.iter().any(|root| {
                         matches!(root.outcome, ProviderRootEnumerationOutcome::Complete)
                             && key
                                 .split_once(':')
                                 .is_some_and(|(provider, _)| provider == root.provider.as_str())
-                            && root
-                                .canonical_root_path
-                                .as_ref()
-                                .is_some_and(|path| rejection.source_path().starts_with(path))
+                            && root.canonical_root_path.as_ref().is_some_and(|path| {
+                                checkpoint.rejection.source_path().starts_with(path)
+                            })
                     })
             });
             let vanished = state
@@ -1700,10 +1744,7 @@ impl SessionIndex {
             .unwrap()
             .sources
             .get(&source.source_key)
-            .is_some_and(|indexed| {
-                indexed.fingerprint == fingerprint
-                    && indexed.canonical_path.as_ref() == Some(&source.canonical_path)
-            })
+            .is_some_and(|indexed| indexed.is_current(source, fingerprint))
     }
 
     fn source_is_rejected(
@@ -1716,7 +1757,13 @@ impl SessionIndex {
             .unwrap()
             .rejections
             .get(&source.source_key)
-            .is_some_and(|rejection| rejection.is_current(&source.canonical_path, fingerprint))
+            .is_some_and(|checkpoint| {
+                (source.provider != IntegrationProvider::Pi
+                    || checkpoint.pi_index_version == Some(PI_INDEX_VERSION))
+                    && checkpoint
+                        .rejection
+                        .is_current(&source.canonical_path, fingerprint)
+            })
     }
 
     pub(crate) fn sync_source(
@@ -1764,22 +1811,24 @@ impl SessionIndex {
                 ),
                 Err(error) => {
                     if error.permanent
-                        && let Some(rejection) =
-                            crate::transcript_identity::SourceRejection::capture(
-                                &source.canonical_path,
-                                fingerprint,
-                                &error.message,
-                            )
+                        && let Some(rejection) = SourceRejection::capture(
+                            &source.canonical_path,
+                            fingerprint,
+                            &error.message,
+                        )
                     {
                         log::warn!(
                             "Search source rejected; retaining last-good documents: {}",
                             rejection.message
                         );
-                        self.state
-                            .lock()
-                            .unwrap()
-                            .rejections
-                            .insert(source.source_key.clone(), rejection);
+                        self.state.lock().unwrap().rejections.insert(
+                            source.source_key.clone(),
+                            SearchSourceRejection {
+                                rejection,
+                                pi_index_version: (source.provider == IntegrationProvider::Pi)
+                                    .then_some(PI_INDEX_VERSION),
+                            },
+                        );
                         Ok(0)
                     } else {
                         Err(error.message)
@@ -1827,9 +1876,7 @@ impl SessionIndex {
             .sources
             .get(&source.source_key)
             .is_some_and(|indexed| {
-                indexed.fingerprint == fingerprint
-                    && indexed.hints == hints
-                    && indexed.canonical_path.as_ref() == Some(&source.canonical_path)
+                indexed.is_current(source, fingerprint) && indexed.hints == hints
             })
         {
             return Ok(0);
@@ -1848,23 +1895,27 @@ impl SessionIndex {
                 }
             }
         }
-        let hostname = hints
+        let checkpoint = IndexedSource {
+            fingerprint,
+            session_id: extracted.session_id.clone(),
+            hints,
+            canonical_path: Some(source.canonical_path.clone()),
+            pi_index_version: (source.provider == IntegrationProvider::Pi)
+                .then_some(PI_INDEX_VERSION),
+        };
+        let hostname = checkpoint
+            .hints
             .as_ref()
             .and_then(|hints| hints.host.as_deref())
             .filter(|host| !host.is_empty())
             .unwrap_or(hostname);
-        let project = hints
+        let project = checkpoint
+            .hints
             .as_ref()
             .and_then(|hints| hints.project.as_deref())
             .or(extracted.project_name.as_deref())
             .filter(|name| !name.is_empty())
             .unwrap_or("unknown");
-        let checkpoint = IndexedSource {
-            fingerprint,
-            session_id: extracted.session_id.clone(),
-            hints: hints.clone(),
-            canonical_path: Some(source.canonical_path.clone()),
-        };
         let checkpoint_doc = self.checkpoint_document(&source.source_key, &checkpoint)?;
         let mut writer = self.writer.lock().unwrap();
         let result = (|| {
@@ -1892,15 +1943,7 @@ impl SessionIndex {
             return Err(error);
         }
         state.rejections.remove(&source.source_key);
-        state.sources.insert(
-            source.source_key.clone(),
-            IndexedSource {
-                fingerprint,
-                session_id: extracted.session_id.clone(),
-                hints,
-                canonical_path: Some(source.canonical_path.clone()),
-            },
-        );
+        state.sources.insert(source.source_key.clone(), checkpoint);
         Ok(extracted.messages.len())
     }
     // -------------------------------------------------------------------
@@ -1999,28 +2042,21 @@ impl SessionIndex {
             ])),
         ));
 
-        // Project facet filter
+        // Match exact cwd, the Pi basename alias, or the current/legacy facet.
         if let Some(ref proj) = filters.project {
-            let facet = Facet::from(&format!("/{proj}"));
-            let facet_query = Box::new(TermQuery::new(
+            let facet = Facet::from_path([proj]);
+            let legacy_facet = Facet::from(&format!("/{proj}"));
+            let mut terms = vec![
+                Term::from_field_text(f.project_path, proj),
                 Term::from_facet(f.project, &facet),
-                IndexRecordOption::Basic,
-            ));
-            if Path::new(proj).is_absolute() {
-                let path_query = Box::new(TermQuery::new(
-                    Term::from_field_text(f.project_path, proj),
-                    IndexRecordOption::Basic,
-                ));
-                clauses.push((
-                    Occur::Must,
-                    Box::new(BooleanQuery::new(vec![
-                        (Occur::Should, path_query),
-                        (Occur::Should, facet_query),
-                    ])),
-                ));
-            } else {
-                clauses.push((Occur::Must, facet_query));
+            ];
+            if legacy_facet != facet {
+                terms.push(Term::from_facet(f.project, &legacy_facet));
             }
+            clauses.push((
+                Occur::Must,
+                Box::new(BooleanQuery::new_multiterms_query(terms)),
+            ));
         }
 
         // Host facet filter
@@ -2168,12 +2204,7 @@ impl SessionIndex {
 
             let get_facet_str = |field: Field| -> String {
                 doc.get_first(field)
-                    .and_then(|v| {
-                        v.as_value().as_facet().map(|f| {
-                            // Strip leading "/"
-                            f.strip_prefix('/').unwrap_or(f).to_string()
-                        })
-                    })
+                    .and_then(|v| v.as_value().as_facet().map(facet_label))
                     .unwrap_or_default()
             };
 
@@ -2248,41 +2279,13 @@ impl SessionIndex {
             )
             .map_err(|e| format!("Facet collection error: {e}"))?;
 
-        let projects = project_counts
-            .get("/")
-            .map(|(facet, count)| FacetCount {
-                name: facet
-                    .to_string()
-                    .strip_prefix('/')
-                    .unwrap_or(&facet.to_string())
-                    .to_string(),
-                count,
-            })
-            .collect();
-
-        let hosts = host_counts
-            .get("/")
-            .map(|(facet, count)| FacetCount {
-                name: facet
-                    .to_string()
-                    .strip_prefix('/')
-                    .unwrap_or(&facet.to_string())
-                    .to_string(),
-                count,
-            })
-            .collect();
-
-        let providers = provider_counts
-            .get("/")
-            .map(|(facet, count)| FacetCount {
-                name: facet
-                    .to_string()
-                    .strip_prefix('/')
-                    .unwrap_or(&facet.to_string())
-                    .to_string(),
-                count,
-            })
-            .collect();
+        let to_count = |(facet, count): (&Facet, u64)| FacetCount {
+            name: facet_label(facet.encoded_str()),
+            count,
+        };
+        let projects = project_counts.get("/").map(to_count).collect();
+        let hosts = host_counts.get("/").map(to_count).collect();
+        let providers = provider_counts.get("/").map(to_count).collect();
 
         Ok(SearchFacets {
             providers,
@@ -2403,6 +2406,11 @@ impl SessionIndex {
     }
 }
 
+fn facet_label(encoded: &str) -> String {
+    // Legacy facets split literal project slashes into hierarchy levels.
+    encoded.replace('\0', "/")
+}
+
 // ---------------------------------------------------------------------------
 // Search result types (serializable for frontend)
 // ---------------------------------------------------------------------------
@@ -2457,7 +2465,13 @@ impl SearchResults {
                     .map(|value| truncate(value, 512)),
                 "snippet": truncate(&hit.snippet, 2_048),
                 "role": truncate(&hit.role, 32),
-                "project": truncate(&hit.project, 512),
+                "project": if hit.provider == IntegrationProvider::Pi
+                    && Path::new(&hit.project).is_absolute()
+                {
+                    hit.project.clone()
+                } else {
+                    truncate(&hit.project, 512)
+                },
                 "session_name": hit
                     .session_name
                     .as_deref()
@@ -2562,7 +2576,7 @@ pub struct ToolAction {
     pub source_ordinal: u64,
     pub block_ordinal: usize,
     pub tool_name: String,
-    pub category: String, // "code_change", "command", "tool_detail"
+    pub category: String, // "code_change", "code_change_attempt", "command", "tool_detail"
     pub file_path: Option<String>,
     pub summary: String,
     pub full_input: Option<String>,  // JSON string, max 10KB
@@ -4032,7 +4046,7 @@ pub(crate) fn extract_pi_session(
     let mut seen = HashSet::new();
     let mut messages: Vec<ExtractedMessage> = Vec::new();
     let mut events = Vec::new();
-    let mut tool_use_map: HashMap<String, ToolUseEntry> = HashMap::new();
+    let mut tool_use_map: HashMap<String, (usize, usize)> = HashMap::new();
     // Injected context is its own entry type, so it is merged back by source
     // ordinal to keep search documents and context windows in file order.
     let mut custom_messages = session.custom_messages.into_iter().peekable();
@@ -4054,6 +4068,14 @@ pub(crate) fn extract_pi_session(
             continue;
         };
 
+        // Pi skips execution after error/abort and fabricates error results for length stops.
+        let tool_calls_run = !matches!(
+            entry
+                .message
+                .get("stopReason")
+                .and_then(serde_json::Value::as_str),
+            Some("error" | "aborted" | "length")
+        );
         let event_kinds = match role {
             "user" => vec![SessionEventKind::UserText],
             "toolResult" => vec![SessionEventKind::UserToolResult],
@@ -4083,15 +4105,6 @@ pub(crate) fn extract_pi_session(
                                     == Some("thinking")
                             })
                         });
-                // Pi never executes tool calls from an errored or aborted
-                // message, so they would otherwise wait forever for a result.
-                let tool_calls_run = !matches!(
-                    entry
-                        .message
-                        .get("stopReason")
-                        .and_then(serde_json::Value::as_str),
-                    Some("error" | "aborted")
-                );
                 let tool_kind = content
                     .and_then(serde_json::Value::as_array)
                     .and_then(|blocks| {
@@ -4143,38 +4156,19 @@ pub(crate) fn extract_pi_session(
             else {
                 continue;
             };
-            let output = entry.tool_output;
-            let is_error = Some(
-                entry
-                    .message
-                    .get("isError")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-            );
-            let details_json = entry.tool_details;
-            let result_image_count = Some(pi_tool_result_image_count(entry.message.get("content")));
-            if let Some(tool_entry) = tool_use_map.get(tool_use_id)
-                && let Some(message) = messages.get_mut(tool_entry.message_idx)
-            {
-                if let Some(action) = message
-                    .tool_actions
-                    .iter_mut()
-                    .find(|action| action.tool_use_id == tool_use_id)
-                {
-                    action.full_output = output.clone();
-                    action.is_error = is_error;
-                    action.details_json = details_json;
-                    action.result_image_count = result_image_count;
-                }
-                if tool_entry.category == "command"
-                    && let Some(output) = &output
-                    && let Some(command) = message
-                        .commands_run
-                        .iter_mut()
-                        .find(|command| command.starts_with(&tool_entry.summary))
-                {
-                    *command = format!("{}\n{}", tool_entry.summary, truncate(output, 300));
-                }
+            if let Some(&(message_idx, action_idx)) = tool_use_map.get(tool_use_id) {
+                let action = &mut messages[message_idx].tool_actions[action_idx];
+                action.full_output = entry.tool_output;
+                action.is_error = Some(
+                    entry
+                        .message
+                        .get("isError")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                );
+                action.details_json = entry.tool_details;
+                action.result_image_count =
+                    Some(pi_tool_result_image_count(entry.message.get("content")));
             }
             continue;
         }
@@ -4187,14 +4181,10 @@ pub(crate) fn extract_pi_session(
             .get("content")
             .map(pi_message_text)
             .unwrap_or_default();
-        let mut tools_used = Vec::new();
-        let mut files_modified = Vec::new();
-        let mut code_changes = Vec::new();
-        let mut commands_run = Vec::new();
-        let mut tool_details = Vec::new();
         let mut tool_actions = Vec::new();
 
         if role == "assistant"
+            && tool_calls_run
             && let Some(blocks) = entry
                 .message
                 .get("content")
@@ -4223,28 +4213,18 @@ pub(crate) fn extract_pi_session(
                     .map(|(added, removed)| (Some(added), Some(removed)))
                     .unwrap_or((None, None));
 
-                tools_used.push(tool_name.to_string());
-                match category.as_str() {
-                    "code_change" => {
-                        code_changes.push(summary.clone());
-                        if let Some(path) = &file_path
-                            && !path.is_empty()
-                        {
-                            files_modified.push(path.clone());
-                        }
-                    }
-                    "command" => commands_run.push(summary.clone()),
-                    _ => tool_details.push(summary.clone()),
+                if !tool_use_id.is_empty() {
+                    tool_use_map.insert(tool_use_id.clone(), (messages.len(), tool_actions.len()));
                 }
                 tool_actions.push(ToolAction {
-                    tool_use_id: tool_use_id.clone(),
+                    tool_use_id,
                     source_ordinal: entry.source_ordinal,
                     block_ordinal,
                     tool_name: tool_name.to_string(),
-                    category: category.clone(),
-                    file_path: file_path.clone(),
-                    summary: summary.clone(),
-                    full_input: full_input.clone(),
+                    category,
+                    file_path,
+                    summary,
+                    full_input,
                     full_output: None,
                     is_error: None,
                     details_json: None,
@@ -4254,20 +4234,6 @@ pub(crate) fn extract_pi_session(
                     lines_removed,
                     timestamp: entry.base.timestamp.clone(),
                 });
-                if !tool_use_id.is_empty() {
-                    tool_use_map.insert(
-                        tool_use_id,
-                        ToolUseEntry {
-                            tool_name: tool_name.to_string(),
-                            category,
-                            file_path,
-                            summary,
-                            full_input,
-                            timestamp: entry.base.timestamp.clone(),
-                            message_idx: messages.len(),
-                        },
-                    );
-                }
             }
         }
 
@@ -4282,11 +4248,11 @@ pub(crate) fn extract_pi_session(
             content,
             timestamp: entry.base.timestamp,
             git_branch: String::new(),
-            tools_used,
-            files_modified,
-            code_changes,
-            commands_run,
-            tool_details,
+            tools_used: Vec::new(),
+            files_modified: Vec::new(),
+            code_changes: Vec::new(),
+            commands_run: Vec::new(),
+            tool_details: Vec::new(),
             tool_actions,
             parent_uuid: entry.base.parent_id,
             cwd: Some(cwd.clone()),
@@ -4296,6 +4262,36 @@ pub(crate) fn extract_pi_session(
     for custom in custom_messages {
         if let Some(message) = pi_custom_message(custom, &session_id, &cwd, &mut seen) {
             messages.push(message);
+        }
+    }
+
+    // Only the final result for each call can establish a completed modification.
+    for message in &mut messages {
+        for action in &mut message.tool_actions {
+            message.tools_used.push(action.tool_name.clone());
+            match action.category.as_str() {
+                "code_change" if action.is_error == Some(false) => {
+                    message.code_changes.push(action.summary.clone());
+                    if let Some(path) = &action.file_path
+                        && !path.is_empty()
+                    {
+                        message.files_modified.push(path.clone());
+                    }
+                }
+                "code_change" => {
+                    action.category = "code_change_attempt".into();
+                    action.file_path = None;
+                    action.lines_added = Some(0);
+                    action.lines_removed = Some(0);
+                    action.summary = format!("Attempted {}", action.summary);
+                    message.tool_details.push(action.summary.clone());
+                }
+                "command" => message.commands_run.push(match &action.full_output {
+                    Some(output) => format!("{}\n{}", action.summary, truncate(output, 300)),
+                    None => action.summary.clone(),
+                }),
+                _ => message.tool_details.push(action.summary.clone()),
+            }
         }
     }
 
@@ -5647,6 +5643,25 @@ mod tests {
         assert_eq!(results.total_hits, 1);
         assert_eq!(results.hits[0].session_id, "pi-startup");
 
+        // An unchanged transcript with a legacy checkpoint needs exactly one replacement.
+        let source = &inventory.sources[0];
+        index
+            .state
+            .lock()
+            .unwrap()
+            .sources
+            .get_mut(&source.source_key)
+            .unwrap()
+            .pi_index_version = None;
+        assert_eq!(
+            index.sync_without_emit().expect("refresh Pi index version"),
+            1
+        );
+        assert_eq!(
+            index.sync_without_emit().expect("skip current Pi source"),
+            0
+        );
+
         unsafe {
             std::env::remove_var("QUILL_DEMO_MODE");
             std::env::remove_var("QUILL_DATA_DIR");
@@ -6806,6 +6821,7 @@ mod tests {
     }
 
     // @lat: [[runtime-rollup-tests#Runtime Rollup Test Specs#Waits On People And Sub-Agents]]
+    // @lat: [[session-search-tests#Session Search Test Specs#Pi Code Change Attempts]]
     #[test]
     fn tool_call_waits_classify_by_name_and_unexecuted_pi_calls_are_output() {
         use SessionEventKind::{AsstAgentWait, AsstHumanWait, AsstToolUse};
@@ -6854,6 +6870,7 @@ mod tests {
             message("delegated", "toolUse", "subagent"),
             message("aborted", "aborted", "bash"),
             message("errored", "error", "bash"),
+            message("truncated", "length", "write"),
         ]
         .into_iter()
         .map(|entry| entry.to_string())
@@ -6877,7 +6894,16 @@ mod tests {
                 (2, AsstAgentWait),
                 (3, SessionEventKind::AsstText),
                 (4, SessionEventKind::AsstText),
+                (5, SessionEventKind::AsstText),
             ]
+        );
+        assert_eq!(
+            extracted
+                .messages
+                .iter()
+                .map(|message| message.uuid.as_str())
+                .collect::<Vec<_>>(),
+            vec!["asked", "delegated"]
         );
     }
 
@@ -6988,6 +7014,7 @@ mod tests {
                     "content": [
                         {"type": "toolCall", "id": "command", "name": "bash", "arguments": {"command": "echo hi"}},
                         {"type": "toolCall", "id": "code", "name": "write", "arguments": {"path": "src/main.rs", "content": "one\ntwo"}},
+                        {"type": "toolCall", "id": "missing", "name": "write", "arguments": {"path": "src/lib.rs", "content": "unconfirmed"}},
                         {"type": "toolCall", "id": "detail", "name": "read", "arguments": {"path": "README.md"}}
                     ]
                 }
@@ -7074,7 +7101,18 @@ mod tests {
         assert_eq!(code.is_error, Some(true));
         assert_eq!(code.details_json, None);
         assert_eq!(code.result_image_count, Some(2));
-        assert_eq!((code.lines_added, code.lines_removed), (Some(2), Some(0)));
+        assert_eq!(action("missing").is_error, None);
+        for attempt in [code, action("missing")] {
+            assert_eq!(attempt.category, "code_change_attempt");
+            assert_eq!(
+                (attempt.lines_added, attempt.lines_removed),
+                (Some(0), Some(0))
+            );
+            assert_eq!(attempt.file_path, None);
+        }
+        let message = &extracted.messages[0];
+        assert!(message.files_modified.is_empty());
+        assert!(message.code_changes.is_empty());
 
         let detail = action("detail");
         assert_eq!(detail.is_error, Some(false));
@@ -7131,15 +7169,17 @@ mod tests {
         assert_eq!(result.total_hits, 1);
         assert_eq!(result.hits[0].provider, IntegrationProvider::Pi);
         assert_eq!(result.hits[0].message_id, "pi-entry");
-        assert_eq!(result.hits[0].project, "quill");
+        assert_eq!(result.hits[0].project, "/work/quill");
         assert_eq!(result.hits[0].host, "host");
+        let facets = index.get_facets().expect("facets");
+        assert_eq!(facets.projects.len(), 1);
+        assert_eq!(facets.projects[0].name, result.hits[0].project);
+        assert_eq!(facets.projects[0].count, 1);
         assert!(
-            index
-                .get_facets()
-                .expect("facets")
+            facets
                 .providers
                 .iter()
-                .any(|facet| { facet.name == "pi" && facet.count == 1 })
+                .any(|facet| facet.name == "pi" && facet.count == 1)
         );
     }
 
@@ -7380,6 +7420,7 @@ mod tests {
     // @lat: [[session-search-tests#Session Search Test Specs#Compact AI Results]]
     #[test]
     fn compact_search_results_omit_content_and_obey_byte_budget() {
+        let project = format!("/work/{}quill", "nested/".repeat(75));
         let hit = SearchHit {
             source_key: None,
             provider: IntegrationProvider::Pi,
@@ -7389,7 +7430,7 @@ mod tests {
             content: "raw-tool-output".repeat(10_000),
             snippet: "matching snippet ".repeat(1_000),
             role: "assistant".to_string(),
-            project: "quill".to_string(),
+            project: project.clone(),
             session_name: Some("named session".to_string()),
             host: "host".to_string(),
             timestamp: "2026-08-14T08:00:01Z".to_string(),
@@ -7413,6 +7454,7 @@ mod tests {
         assert!(encoded.len() <= 32 * 1024);
         assert!(!hits.is_empty());
         assert!(hits.iter().all(|hit| hit.get("content").is_none()));
+        assert!(hits.iter().all(|hit| hit["project"] == project));
         assert!(
             hits.iter()
                 .all(|hit| hit["session_name"] == "named session")
@@ -7421,6 +7463,7 @@ mod tests {
     }
 
     // @lat: [[pi-notify-index-tests#Pi Notify Index Test Specs#Working Directory Filter]]
+    // @lat: [[session-search-tests#Session Search Test Specs#Pi Project Facets And Checkpoints]]
     #[test]
     fn absolute_project_filter_distinguishes_same_named_directories() {
         let temp = TempDir::new().expect("tempdir");
@@ -7466,6 +7509,36 @@ mod tests {
 
         assert_eq!(result.total_hits, 1);
         assert_eq!(result.hits[0].message_id, "message-a");
+        assert_eq!(result.hits[0].project, "/work/team-a/quill");
+        assert_eq!(
+            result.compact_for_ai(COMPACT_SEARCH_MAX_BYTES)["hits"][0]["project"],
+            "/work/team-a/quill"
+        );
+        let facets = index.get_facets().expect("project facets");
+        assert_eq!(
+            facets
+                .projects
+                .iter()
+                .map(|project| (project.name.as_str(), project.count))
+                .collect::<Vec<_>>(),
+            [("/work/team-a/quill", 1), ("/work/team-b/quill", 1)]
+        );
+        assert_eq!(
+            index
+                .search(
+                    "shared-search-term",
+                    &SearchFilters {
+                        project: Some("quill".into()),
+                        ..SearchFilters::default()
+                    },
+                    "relevance",
+                    0,
+                    10,
+                )
+                .expect("search basename alias")
+                .total_hits,
+            2
+        );
     }
 
     // @lat: [[session-search-tests#Session Search Test Specs#Schema Migration Measurement]]

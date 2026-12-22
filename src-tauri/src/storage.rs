@@ -1,4 +1,5 @@
 pub(crate) mod cpa;
+mod pi_forks;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[cfg(any(unix, windows))]
@@ -105,7 +106,7 @@ use crate::models::{
 /// a newer build would silently skip every unknown migration, start clean, and
 /// then fail every analytics insert on a column it cannot satisfy. `init`
 /// refuses to open anything above this instead.
-pub(crate) const MAX_SUPPORTED_SCHEMA_VERSION: i32 = 53;
+pub(crate) const MAX_SUPPORTED_SCHEMA_VERSION: i32 = 54;
 
 #[derive(Clone, Debug)]
 pub(crate) struct StartupMigrationPlan {
@@ -176,6 +177,15 @@ struct CurrentPiLifecycle {
     process_instance_id: String,
     sequence: i64,
     occurred_at_ms: i64,
+}
+
+pub(crate) struct PiClosedOccurrence {
+    pub(crate) normalized_host: String,
+    pub(crate) session_id: String,
+    pub(crate) process_instance_id: String,
+    pub(crate) sequence: u64,
+    pub(crate) occurred_at_ms: i64,
+    pub(crate) closed_at_ms: i64,
 }
 
 fn pi_lineage_columns(lineage: &PiProtocolV2Lineage) -> (&'static str, Option<&str>, Option<&str>) {
@@ -4053,6 +4063,48 @@ fn insert_owned_skill_usages_in_transaction<'a>(
     Ok(())
 }
 
+fn fold_source_model_hourly(
+    tx: &rusqlite::Transaction<'_>,
+    provider: &str,
+    key: &str,
+    rollup_analytics_session_id: Option<&str>,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT INTO model_usage_hourly (
+              hour_utc, provider, derived_model_id, source_key,
+              analytics_session_id, obs_count, turn_count,
+              token_count, sidechain_count, input_tokens,
+              input_tokens_present, output_tokens,
+              output_tokens_present, cache_creation_tokens,
+              cache_creation_tokens_present, cache_read_tokens,
+              cache_read_tokens_present, first_observed_at_ms,
+              last_observed_at_ms, raw_pruned
+           )
+           SELECT (observed_at_ms / ?4) * ?4,
+                  provider, COALESCE(derived_model_id, ''), source_key,
+                  ?3, COUNT(*), SUM(observation_kind = 'turn'),
+                  SUM(observation_kind = 'token'), SUM(is_sidechain),
+                  SUM(COALESCE(input_tokens, 0)), COUNT(input_tokens),
+                  SUM(COALESCE(output_tokens, 0)), COUNT(output_tokens),
+                  SUM(COALESCE(cache_creation_tokens, 0)),
+                  COUNT(cache_creation_tokens),
+                  SUM(COALESCE(cache_read_tokens, 0)),
+                  COUNT(cache_read_tokens), MIN(observed_at_ms),
+                  MAX(observed_at_ms), 0
+           FROM model_usage_observations
+           WHERE provider = ?1 AND source_key = ?2
+           GROUP BY 1, 2, 3, 4
+           ON CONFLICT(hour_utc, provider, derived_model_id, source_key)
+           DO NOTHING",
+        params![
+            provider,
+            key,
+            rollup_analytics_session_id,
+            MODEL_ROLLUP_HOUR_MS,
+        ],
+    )
+}
+
 fn delete_model_rollups_for_sources_in_transaction(
     tx: &rusqlite::Transaction<'_>,
     sources: &[(String, String)],
@@ -5634,7 +5686,8 @@ impl Storage {
                             lifecycle.occurred_at_ms, live.cwd,
                             lifecycle.lineage_state,
                             lifecycle.direct_parent_session_id,
-                            lifecycle.lineage_reason, lifecycle.agent_role
+                            lifecycle.lineage_reason, lifecycle.agent_role,
+                            lifecycle.current_sequence
                      FROM pi_session_lifecycle AS lifecycle
                      LEFT JOIN live_analytics_sessions AS live
                        ON live.provider='pi'
@@ -5653,6 +5706,7 @@ impl Storage {
                         normalized_host: row.get(0)?,
                         session_id: row.get(1)?,
                         process_instance_id: row.get(2)?,
+                        sequence: row.get(10)?,
                         origin_at_ms: row.get(3)?,
                         occurred_at_ms: row.get(4)?,
                         cwd: row.get(5)?,
@@ -5675,11 +5729,22 @@ impl Storage {
     pub(crate) fn load_pi_recently_closed_sessions(
         &self,
     ) -> Result<Vec<(String, String, i64)>, String> {
+        Ok(self
+            .load_pi_recently_closed_occurrences()?
+            .into_iter()
+            .map(|row| (row.normalized_host, row.session_id, row.closed_at_ms))
+            .collect())
+    }
+
+    pub(crate) fn load_pi_recently_closed_occurrences(
+        &self,
+    ) -> Result<Vec<PiClosedOccurrence>, String> {
         let cutoff = (Utc::now() - crate::live_tracker::IDLE_AFTER).timestamp_millis();
         let conn = self.conn.lock().unwrap();
         let mut statement = conn
-            .prepare(
-                "SELECT normalized_hostname, session_id, closed_at_ms
+            .prepare_cached(
+                "SELECT normalized_hostname, session_id, process_instance_id,
+                        current_sequence, occurred_at_ms, closed_at_ms
                  FROM pi_session_lifecycle
                  WHERE provider='pi'
                    AND lifecycle_state='closed'
@@ -5688,7 +5753,14 @@ impl Storage {
             .map_err(|error| format!("Prepare Pi closed load: {error}"))?;
         let rows = statement
             .query_map(params![cutoff], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                Ok(PiClosedOccurrence {
+                    normalized_host: row.get(0)?,
+                    session_id: row.get(1)?,
+                    process_instance_id: row.get(2)?,
+                    sequence: row.get(3)?,
+                    occurred_at_ms: row.get(4)?,
+                    closed_at_ms: row.get(5)?,
+                })
             })
             .map_err(|error| format!("Query Pi closed load: {error}"))?
             .collect::<Result<Vec<_>, _>>()
@@ -6087,12 +6159,18 @@ impl Storage {
         delete_runtime_rollups_for_sources_in_transaction(&tx, &rollup_sources)?;
         for key in &keys {
             if proof.provider == IntegrationProvider::Pi {
+                pi_forks::adjust_compacted_hours(&tx, key, -1)
+                    .map_err(|error| format!("Release pruned Pi token hours: {error}"))?;
+                pi_forks::release_owner(&tx, key)
+                    .map_err(|error| format!("Release pruned Pi fork owner: {error}"))?;
+                tx.execute("DELETE FROM pi_fork_copies WHERE source_key = ?1", [key])
+                    .map_err(|error| format!("Delete Pi fork dependencies: {error}"))?;
                 tx.execute(
                     "DELETE FROM token_snapshots
                      WHERE provider = 'pi'
                        AND (hostname, session_id) IN (
-                           SELECT normalized_hostname, session_id
-                           FROM pi_session_lifecycle
+                           SELECT hostname, analytics_session_id
+                           FROM model_observation_sources
                            WHERE provider = 'pi' AND source_key = ?1
                        )",
                     params![key],
@@ -6136,6 +6214,10 @@ impl Storage {
                 params![proof.provider.as_str(), key],
             )
             .map_err(|e| format!("Delete transcript source: {e}"))?;
+        }
+        if proof.provider == IntegrationProvider::Pi && !keys.is_empty() {
+            bump_rollup_generation_in_transaction(&tx)?;
+            bump_model_data_revision(&tx)?;
         }
         tx.commit()
             .map_err(|e| format!("Commit transcript prune: {e}"))?;
@@ -6268,6 +6350,9 @@ impl Storage {
                 .map_err(|e| format!("Commit suppressed transcript source: {e}"))?;
             return Ok(TranscriptAnalyticsReplacement::SuppressedUnchanged);
         }
+        let had_pi_copies = snapshot.pi_evidence.is_some()
+            && pi_forks::before_replace(&tx, &source.source_key)
+                .map_err(|error| format!("Prepare Pi fork replacement: {error}"))?;
         for table in [
             "session_events",
             "response_times",
@@ -6326,12 +6411,6 @@ impl Storage {
             )
             .map_err(|e| format!("Delete Pi model observations: {e}"))?;
             tx.execute(
-                "DELETE FROM model_usage_hourly
-                 WHERE provider = 'pi' AND source_key = ?1 AND raw_pruned = 0",
-                params![source.source_key],
-            )
-            .map_err(|e| format!("Delete Pi model rollups: {e}"))?;
-            tx.execute(
                 "DELETE FROM model_observation_sources
                  WHERE provider = 'pi' AND source_key = ?1",
                 params![source.source_key],
@@ -6351,12 +6430,6 @@ impl Storage {
                 )
                 .map_err(|e| format!("Delete Pi persisted lifecycle: {e}"))?;
             }
-            tx.execute(
-                "DELETE FROM token_snapshots
-                 WHERE provider = 'pi' AND session_id = ?1 AND hostname = ?2",
-                params![source.analytics_session_id, source.hostname],
-            )
-            .map_err(|e| format!("Delete Pi token snapshots: {e}"))?;
         }
         // Retention's durability hinges on this one read. The replace above
         // has just deleted every owned row for the source, so an unfiltered
@@ -6627,9 +6700,10 @@ impl Storage {
                 .iter()
                 .filter(|row| watermark_ms.is_none_or(|cutoff| row.observed_at_ms >= cutoff))
                 .collect::<Vec<_>>();
-            for row in &retained_usage {
-                tx.execute(
-                    "INSERT OR IGNORE INTO model_usage_observations (
+            {
+                let mut insert = tx
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO model_usage_observations (
                          provider, source_key, source_record_key, source_ordinal,
                          observation_kind, source_session_id,
                          analytics_session_id, chain_id, turn_id,
@@ -6647,115 +6721,39 @@ impl Storage {
                          ?15, ?16, ?17, ?18, ?19, ?20, 'direct', ?6,
                          ?21, ?22, ?23, ?24, ?25
                      )",
-                    params![
-                        source.source_key,
-                        row.source_record_key,
-                        row.source_ordinal,
-                        row.observation_kind.as_str(),
-                        source.source_session_id,
-                        row.turn_id,
-                        row.model_id,
-                        source_cwd,
-                        source.hostname,
-                        row.observed_at_ms,
-                        row.input_tokens,
-                        row.output_tokens,
-                        row.cache_creation_tokens,
-                        row.cache_read_tokens,
-                        row.reasoning_tokens,
-                        row.stop_reason,
-                        row.had_error.map(i64::from),
-                        row.tokens_before,
-                        row.reasoning_duration_ms,
-                        row.model_evidence.as_str(),
-                        row.input_cost,
-                        row.output_cost,
-                        row.cache_read_cost,
-                        row.cache_write_cost,
-                        row.total_cost,
-                    ],
-                )
-                .map_err(|e| format!("Insert persisted Pi usage: {e}"))?;
-                tx.execute(
-                    "INSERT INTO token_snapshots (
-                         provider, session_id, hostname, timestamp,
-                         observation_kind, input_tokens, output_tokens,
-                         cache_creation_input_tokens,
-                         cache_read_input_tokens, cwd, is_sidechain,
-                         agent_id, parent_uuid
-                     ) VALUES (
-                         'pi', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
-                         0, NULL, NULL
-                     )",
-                    params![
-                        source.analytics_session_id,
-                        source.hostname,
-                        row.timestamp,
-                        row.observation_kind.as_str(),
-                        row.input_tokens,
-                        row.output_tokens,
-                        row.cache_creation_tokens,
-                        row.cache_read_tokens,
-                        source_cwd,
-                    ],
-                )
-                .map_err(|e| format!("Insert persisted Pi token snapshot: {e}"))?;
-                tx.execute(
-                    "INSERT INTO model_usage_hourly (
-                         hour_utc, provider, derived_model_id, source_key,
-                         analytics_session_id, obs_count, turn_count,
-                         token_count, sidechain_count, input_tokens,
-                         input_tokens_present, output_tokens,
-                         output_tokens_present, cache_creation_tokens,
-                         cache_creation_tokens_present, cache_read_tokens,
-                         cache_read_tokens_present, first_observed_at_ms,
-                         last_observed_at_ms, raw_pruned
-                     ) VALUES (
-                         (?1 / ?10) * ?10, 'pi', ?2, ?3, ?4, 1, ?5, 0, 0,
-                         ?6, 1, ?7, 1, ?8, 1, ?9, 1, ?1, ?1, 0
-                     )
-                     ON CONFLICT(hour_utc, provider, derived_model_id, source_key)
-                     DO UPDATE SET
-                         obs_count = model_usage_hourly.obs_count + 1,
-                         turn_count = model_usage_hourly.turn_count
-                             + excluded.turn_count,
-                         input_tokens = model_usage_hourly.input_tokens + excluded.input_tokens,
-                         input_tokens_present = model_usage_hourly.input_tokens_present + 1,
-                         output_tokens = model_usage_hourly.output_tokens + excluded.output_tokens,
-                         output_tokens_present = model_usage_hourly.output_tokens_present + 1,
-                         cache_creation_tokens = model_usage_hourly.cache_creation_tokens
-                             + excluded.cache_creation_tokens,
-                         cache_creation_tokens_present =
-                             model_usage_hourly.cache_creation_tokens_present + 1,
-                         cache_read_tokens = model_usage_hourly.cache_read_tokens
-                             + excluded.cache_read_tokens,
-                         cache_read_tokens_present =
-                             model_usage_hourly.cache_read_tokens_present + 1,
-                         first_observed_at_ms = MIN(
-                             model_usage_hourly.first_observed_at_ms,
-                             excluded.first_observed_at_ms
-                         ),
-                         last_observed_at_ms = MAX(
-                             model_usage_hourly.last_observed_at_ms,
-                             excluded.last_observed_at_ms
-                         )
-                     WHERE model_usage_hourly.raw_pruned = 0",
-                    params![
-                        row.observed_at_ms,
-                        row.model_id.as_deref().unwrap_or(""),
-                        source.source_key,
-                        source.analytics_session_id,
-                        i64::from(
-                            row.observation_kind == crate::model_usage::ObservationKind::Turn
-                        ),
-                        row.input_tokens,
-                        row.output_tokens,
-                        row.cache_creation_tokens,
-                        row.cache_read_tokens,
-                        MODEL_ROLLUP_HOUR_MS,
-                    ],
-                )
-                .map_err(|e| format!("Fold persisted Pi usage: {e}"))?;
+                    )
+                    .map_err(|e| format!("Prepare persisted Pi usage: {e}"))?;
+                for row in &retained_usage {
+                    insert
+                        .execute(params![
+                            source.source_key,
+                            row.source_record_key,
+                            row.source_ordinal,
+                            row.observation_kind.as_str(),
+                            source.source_session_id,
+                            row.turn_id,
+                            row.model_id,
+                            source_cwd,
+                            source.hostname,
+                            row.observed_at_ms,
+                            row.input_tokens,
+                            row.output_tokens,
+                            row.cache_creation_tokens,
+                            row.cache_read_tokens,
+                            row.reasoning_tokens,
+                            row.stop_reason,
+                            row.had_error.map(i64::from),
+                            row.tokens_before,
+                            row.reasoning_duration_ms,
+                            row.model_evidence.as_str(),
+                            row.input_cost,
+                            row.output_cost,
+                            row.cache_read_cost,
+                            row.cache_write_cost,
+                            row.total_cost,
+                        ])
+                        .map_err(|e| format!("Insert persisted Pi usage: {e}"))?;
+                }
             }
             let first_activity = retained_usage.iter().map(|row| row.observed_at_ms).min();
             let last_activity = retained_usage.iter().map(|row| row.observed_at_ms).max();
@@ -6789,10 +6787,15 @@ impl Storage {
                 ],
             )
             .map_err(|e| format!("Register persisted Pi model source: {e}"))?;
-            if !retained_usage.is_empty() {
-                bump_rollup_generation_in_transaction(&tx)?;
-                bump_model_data_revision(&tx)?;
-            }
+            pi_forks::reconcile(
+                &tx,
+                &source.source_key,
+                evidence.header_at_ms,
+                had_pi_copies,
+            )
+            .map_err(|error| format!("Reconcile Pi fork evidence: {error}"))?;
+            bump_rollup_generation_in_transaction(&tx)?;
+            bump_model_data_revision(&tx)?;
         }
         if fold_runtime_rollup {
             refold_runtime_source(&tx, source)?;
@@ -6805,11 +6808,11 @@ impl Storage {
                      parent_chain_id, agent_id, is_sidechain, project,
                      session_name, cwd, hostname, mtime_ns, size_bytes,
                      content_sha256, seen_generation, processing_status,
-                     last_attempt_at_ms, last_success_at_ms, source_kind
+                     last_attempt_at_ms, last_success_at_ms, source_kind, pi_header_at_ms
                  ) VALUES (
                      ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
                      ?12, ?13, ?14, ?15, ?16, ?17, ?18, 'ok', ?19, ?19,
-                     'transcript'
+                     'transcript', ?20
                  )
                  ON CONFLICT(provider, source_key) DO UPDATE SET
                      source_root_key = excluded.source_root_key,
@@ -6832,6 +6835,7 @@ impl Storage {
                      last_attempt_at_ms = excluded.last_attempt_at_ms,
                      last_success_at_ms = excluded.last_success_at_ms,
                      source_kind = 'transcript',
+                     pi_header_at_ms = excluded.pi_header_at_ms,
                      suppressed_sha256 = NULL,
                      suppressed_at_ms = NULL,
                      rejection = NULL,
@@ -6858,6 +6862,7 @@ impl Storage {
                     source.content_sha256,
                     seen_generation,
                     chrono::Utc::now().timestamp_millis(),
+                    snapshot.pi_evidence.as_ref().and_then(|pi| pi.header_at_ms),
                 ],
             )
             .map_err(|e| format!("Upsert transcript source registry: {e}"))?;
@@ -9993,7 +9998,6 @@ impl Storage {
             for (key, value) in [
                 ("transcript_analytics_reingest_pending", "1"),
                 ("pi_persisted_source_reconciliation_pending", "1"),
-                ("pi_spool_cleanup_pending", "1"),
             ] {
                 tx.execute(
                     "INSERT OR REPLACE INTO settings(key, value) VALUES (?1, ?2)",
@@ -10448,6 +10452,42 @@ impl Storage {
             .map_err(|error| format!("Migration 53 drop learning tables: {error}"))?;
             tx.commit()
                 .map_err(|error| format!("Migration 53 commit: {error}"))?;
+        }
+
+        // Recover one Pi source at a time on the retained worker, as in 51.
+        // Last-good rows remain visible until their replacement commits.
+        if current_version < 54 {
+            let tx = conn
+                .transaction()
+                .map_err(|error| format!("Migration 54 begin: {error}"))?;
+            if !table_has_column(&tx, "transcript_analytics_sources", "pi_header_at_ms") {
+                tx.execute_batch(
+                    "ALTER TABLE transcript_analytics_sources ADD COLUMN pi_header_at_ms INTEGER;",
+                )
+                .map_err(|error| format!("Migration 54 Pi header: {error}"))?;
+            }
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_pi_observation_entry
+                     ON model_usage_observations(event_uuid, observed_at_ms) WHERE provider='pi';
+                 CREATE TABLE IF NOT EXISTS pi_fork_copies (
+                     source_key TEXT NOT NULL,
+                     owner_key TEXT NOT NULL,
+                     PRIMARY KEY(source_key, owner_key)
+                 ) WITHOUT ROWID;
+                 CREATE INDEX IF NOT EXISTS idx_pi_fork_copies_owner ON pi_fork_copies(owner_key);
+                 DELETE FROM settings WHERE key IN ('pi_spool_cleanup_pending', 'pi_extension.spool_gap')
+                    OR (key = 'pi_extension.last_error' AND value = 'spool_retired_without_import');
+                 UPDATE context_savings_events SET cwd = NULL, reason = NULL, metadata_json = NULL
+                 WHERE provider = 'pi' AND event_type = 'router.denial' AND source = 'context-router';
+                 UPDATE transcript_analytics_sources
+                 SET mtime_ns = NULL, size_bytes = NULL, content_sha256 = NULL, rejection = NULL
+                 WHERE provider = 'pi' AND source_kind = 'transcript'
+                   AND processing_status != 'suppressed' AND suppressed_sha256 IS NULL;
+                 INSERT INTO schema_version (version) VALUES (54);",
+            )
+            .map_err(|error| format!("Migration 54 Pi fork replay: {error}"))?;
+            tx.commit()
+                .map_err(|error| format!("Migration 54 commit: {error}"))?;
         }
 
         report_migration_progress(
@@ -14153,39 +14193,11 @@ impl Storage {
 
         // @lat: [[backend#Backend#Database#Schema#Hourly Analytics Rollups]]
         let folded_model_rollup_rows = if fold_model_rollup {
-            tx.execute(
-                "INSERT INTO model_usage_hourly (
-                        hour_utc, provider, derived_model_id, source_key,
-                        analytics_session_id, obs_count, turn_count,
-                        token_count, sidechain_count, input_tokens,
-                        input_tokens_present, output_tokens,
-                        output_tokens_present, cache_creation_tokens,
-                        cache_creation_tokens_present, cache_read_tokens,
-                        cache_read_tokens_present, first_observed_at_ms,
-                        last_observed_at_ms, raw_pruned
-                     )
-                     SELECT (observed_at_ms / ?4) * ?4,
-                            provider, COALESCE(derived_model_id, ''), source_key,
-                            ?3, COUNT(*), SUM(observation_kind = 'turn'),
-                            SUM(observation_kind = 'token'), SUM(is_sidechain),
-                            SUM(COALESCE(input_tokens, 0)), COUNT(input_tokens),
-                            SUM(COALESCE(output_tokens, 0)), COUNT(output_tokens),
-                            SUM(COALESCE(cache_creation_tokens, 0)),
-                            COUNT(cache_creation_tokens),
-                            SUM(COALESCE(cache_read_tokens, 0)),
-                            COUNT(cache_read_tokens), MIN(observed_at_ms),
-                            MAX(observed_at_ms), 0
-                     FROM model_usage_observations
-                     WHERE provider = ?1 AND source_key = ?2
-                     GROUP BY 1, 2, 3, 4
-                     ON CONFLICT(hour_utc, provider, derived_model_id, source_key)
-                     DO NOTHING",
-                params![
-                    source.provider.as_str(),
-                    source.source_key,
-                    rollup_analytics_session_id,
-                    MODEL_ROLLUP_HOUR_MS,
-                ],
+            fold_source_model_hourly(
+                &tx,
+                source.provider.as_str(),
+                &source.source_key,
+                rollup_analytics_session_id,
             )
             .map_err(|error| format!("Fold model hourly rollup: {error}"))?
         } else {
@@ -17642,7 +17654,11 @@ impl Storage {
 
     pub fn aggregate_and_cleanup_tokens(&self) -> Result<(), String> {
         let mut conn = self.conn.lock().unwrap();
-        let cutoff = (Utc::now() - TimeDelta::days(30)).to_rfc3339();
+        let cutoff = Utc::now() - TimeDelta::days(30);
+        // Pi source replacement can refold closed hours, but a partial bucket
+        // would otherwise overlap its surviving granular snapshots.
+        let pi_cutoff = cutoff.format("%Y-%m-%dT%H:00:00.000Z").to_string();
+        let cutoff = cutoff.to_rfc3339();
 
         let tx = conn
             .transaction()
@@ -17660,7 +17676,7 @@ impl Storage {
                  SUM(cache_read_input_tokens),
                  COUNT(CASE WHEN observation_kind = 'turn' THEN 1 END)
              FROM token_snapshots
-             WHERE timestamp < ?1
+             WHERE timestamp < ?1 AND (provider != 'pi' OR timestamp < ?2)
              GROUP BY hour, provider, hostname
              ON CONFLICT(hour, hostname, provider) DO UPDATE SET
                  total_input = token_hourly.total_input + excluded.total_input,
@@ -17668,13 +17684,13 @@ impl Storage {
                  total_cache_creation = token_hourly.total_cache_creation + excluded.total_cache_creation,
                  total_cache_read = token_hourly.total_cache_read + excluded.total_cache_read,
                  turn_count = token_hourly.turn_count + excluded.turn_count",
-            params![cutoff],
+            params![cutoff, pi_cutoff],
         )
         .map_err(|e| format!("Token aggregation insert error: {e}"))?;
 
         tx.execute(
-            "DELETE FROM token_snapshots WHERE timestamp < ?1",
-            params![cutoff],
+            "DELETE FROM token_snapshots WHERE timestamp < ?1 AND (provider != 'pi' OR timestamp < ?2)",
+            params![cutoff, pi_cutoff],
         )
         .map_err(|e| format!("Token aggregation delete error: {e}"))?;
 
@@ -20384,10 +20400,7 @@ mod tests {
                  ON model_usage_observations(analytics_session_id, event_uuid)
                  WHERE provider = 'pi' AND event_uuid IS NOT NULL;
                  DELETE FROM schema_version WHERE version IN (46, 47);
-                 DELETE FROM settings WHERE key IN (
-                     'pi_persisted_source_reconciliation_pending',
-                     'pi_spool_cleanup_pending'
-                 );
+                 DELETE FROM settings WHERE key = 'pi_persisted_source_reconciliation_pending';
                  INSERT OR REPLACE INTO settings(key, value)
                  VALUES ('pi_backup_main_probe', 'main');
                  PRAGMA wal_checkpoint(TRUNCATE);

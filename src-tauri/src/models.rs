@@ -268,6 +268,7 @@ pub(crate) struct PiRecoveringSession {
     pub normalized_host: String,
     pub session_id: String,
     pub process_instance_id: String,
+    pub sequence: u64,
     pub origin_at_ms: i64,
     pub occurred_at_ms: i64,
     pub cwd: Option<String>,

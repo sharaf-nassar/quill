@@ -12,6 +12,7 @@
 //! resolution and Codex rollout grouping — fold into the same state through
 //! [`TrackerState::fold_file`], over the per-record evidence primitives at the
 //! end of this file.
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -29,6 +30,7 @@ use crate::models::{
     SessionBreakdown,
 };
 use crate::server::{MAX_CWD_LEN, MAX_STRING_LEN};
+use crate::storage::PiClosedOccurrence;
 
 /// Silence past this cutoff means the producing process is gone rather than
 /// merely quiet: measured inter-record gaps reach p99.9 ≈ 309s, an order of
@@ -42,6 +44,28 @@ struct SessionKey {
     provider: String,
     host: String,
     session_id: String,
+}
+
+#[derive(Debug)]
+struct PiOccurrence {
+    process_instance_id: String,
+    sequence: u64,
+    occurred_at_ms: i64,
+}
+
+impl PiOccurrence {
+    fn order_against(&self, current: &Self) -> Ordering {
+        if self.process_instance_id == current.process_instance_id {
+            self.sequence.cmp(&current.sequence)
+        } else {
+            self.occurred_at_ms.cmp(&current.occurred_at_ms)
+        }
+    }
+}
+
+struct PiEnd {
+    closed_at: DateTime<Utc>,
+    occurrence: Option<PiOccurrence>,
 }
 
 /// Live state folded from one session's transcripts.
@@ -65,8 +89,8 @@ struct LiveSession {
     /// Durable state loaded after restart is visible but not live until the
     /// same process proves itself through protocol-v2 evidence.
     recovering: bool,
-    /// Current Pi process identity, absent for legacy push records.
-    process_instance_id: Option<String>,
+    /// Most recent durable Pi lifecycle occurrence, absent for a disk-only fold.
+    pi_occurrence: Option<PiOccurrence>,
     /// Validated launcher role/name carried onto the active-agent rail.
     agent_role: Option<String>,
     /// A direct Pi tree edge stated by the runtime-owned session layout.
@@ -370,7 +394,7 @@ struct TrackerState {
     /// `session_start` for the same identity clears its entry, and entries
     /// older than the idle window are pruned because a file that old cannot
     /// fold anyway.
-    ended: HashMap<SessionKey, DateTime<Utc>>,
+    ended: HashMap<SessionKey, PiEnd>,
     /// Rollout path per Codex thread id, the only way a spawned rollout's
     /// parent chain can be located. It covers the whole corpus rather than the
     /// live window — an ancestor named by a live spawn is often long quiet —
@@ -744,6 +768,50 @@ impl TrackerState {
         Some((key, FileRole::Pi { run_id }))
     }
 
+    fn remove_pi_session(&mut self, key: &SessionKey) -> bool {
+        if self.sessions.remove(key).is_none() {
+            return false;
+        }
+        // Offsets describe the fold we just removed, not the next occurrence.
+        self.files.retain(|_, tail| &tail.session != key);
+        true
+    }
+
+    fn pi_occurrence_superseded(&self, key: &SessionKey, occurrence: &PiOccurrence) -> bool {
+        self.sessions.get(key).is_some_and(|session| {
+            session.pi_occurrence.as_ref().is_some_and(|current| {
+                let order = occurrence.order_against(current);
+                order == Ordering::Less
+                    || (order == Ordering::Equal
+                        && occurrence.process_instance_id != current.process_instance_id)
+            })
+        }) || self.ended.get(key).is_some_and(|end| {
+            end.occurrence
+                .as_ref()
+                .is_some_and(|current| occurrence.order_against(current) != Ordering::Greater)
+        })
+    }
+
+    fn close_pi_occurrence(
+        &mut self,
+        key: SessionKey,
+        occurrence: PiOccurrence,
+        closed_at: DateTime<Utc>,
+    ) -> bool {
+        if self.pi_occurrence_superseded(&key, &occurrence) {
+            return false;
+        }
+        let removed = self.remove_pi_session(&key);
+        self.ended.insert(
+            key,
+            PiEnd {
+                closed_at,
+                occurrence: Some(occurrence),
+            },
+        );
+        removed
+    }
+
     /// Release sessions that stopped producing evidence, along with the file
     /// offsets they own: memory stays bounded by sessions still alive, and a
     /// revival re-reads from zero.
@@ -756,7 +824,7 @@ impl TrackerState {
         } = self;
         // A tombstone older than the idle window is spent: a file that quiet
         // cannot fold, so nothing is left for it to block.
-        ended.retain(|_, ended_at| now.signed_duration_since(*ended_at) <= IDLE_AFTER);
+        ended.retain(|_, end| now.signed_duration_since(end.closed_at) <= IDLE_AFTER);
         let mut active_agent_ancestors = HashSet::new();
         for (child_key, _child) in sessions
             .iter()
@@ -833,16 +901,32 @@ impl LiveTracker {
                 host: recovered.normalized_host,
                 session_id: recovered.session_id,
             };
+            let occurrence = PiOccurrence {
+                process_instance_id: recovered.process_instance_id,
+                sequence: recovered.sequence,
+                occurred_at_ms: recovered.occurred_at_ms,
+            };
+            if state.pi_occurrence_superseded(&key, &occurrence)
+                || state.sessions.get(&key).is_some_and(|session| {
+                    session
+                        .pi_occurrence
+                        .as_ref()
+                        .is_some_and(|current| occurrence.order_against(current) == Ordering::Equal)
+                })
+            {
+                continue;
+            }
+            state.ended.remove(&key);
             let session = state.sessions.entry(key).or_default();
-            changed |= session.process_instance_id.as_deref()
-                != Some(recovered.process_instance_id.as_str())
-                || !session.recovering;
-            session.last_activity = occurred_at;
-            session.started_at = Some(origin_at);
-            session.cwd = observed_root_cwd(recovered.cwd.as_deref());
+            changed = true;
+            advance(&mut session.last_activity, occurred_at);
+            session.started_at.get_or_insert(origin_at);
+            if let Some(cwd) = observed_root_cwd(recovered.cwd.as_deref()) {
+                session.cwd = Some(cwd);
+            }
             session.ephemeral = false;
             session.recovering = true;
-            session.process_instance_id = Some(recovered.process_instance_id);
+            session.pi_occurrence = Some(occurrence);
             session.lineage = Some(recovered.lineage);
             session.agent_role = recovered.agent_role;
         }
@@ -867,6 +951,11 @@ impl LiveTracker {
             host: event.normalized_host.clone(),
             session_id: event.session_id.clone(),
         };
+        let occurrence = PiOccurrence {
+            process_instance_id: event.process_instance_id.clone(),
+            sequence: event.sequence,
+            occurred_at_ms: occurred_at.timestamp_millis(),
+        };
         let mut state = self.state.lock().unwrap();
         if !state.accepts(IntegrationProvider::Pi.as_str()) {
             return false;
@@ -878,77 +967,58 @@ impl LiveTracker {
                 agent_role,
                 ..
             } => {
-                // A new occurrence of this identity reopens it: the transcript
-                // may fold again.
-                state.ended.remove(&key);
-                let mut changed = previous_session_id.as_ref().is_some_and(|previous| {
-                    state
-                        .sessions
-                        .remove(&SessionKey {
-                            provider: key.provider.clone(),
-                            host: key.host.clone(),
-                            session_id: previous.clone(),
-                        })
-                        .is_some()
-                });
-                if state.sessions.get(&key).is_some_and(|session| {
-                    session.process_instance_id.as_deref()
-                        != Some(event.process_instance_id.as_str())
-                }) {
-                    state.sessions.remove(&key);
-                    changed = true;
+                if state.pi_occurrence_superseded(&key, &occurrence) {
+                    return false;
                 }
+                state.ended.remove(&key);
+                let replaced = previous_session_id.as_ref().is_some_and(|previous| {
+                    state.remove_pi_session(&SessionKey {
+                        provider: key.provider.clone(),
+                        host: key.host.clone(),
+                        session_id: previous.clone(),
+                    })
+                });
+                // The occurrence changes, but the stable transcript and its fold do not.
                 let session = state.sessions.entry(key).or_default();
                 let recovering =
                     event.delivery_source == PiProtocolV2DeliverySource::Reconciliation;
-                changed |= session.started_at != Some(origin_at)
-                    || session.last_activity != occurred_at
+                let lineage = protocol_lineage(lineage);
+                let changed = advance(&mut session.last_activity, occurred_at)
+                    || replaced
+                    || session.started_at.is_none()
+                    || session.ephemeral
                     || session.recovering != recovering
-                    || session.process_instance_id.as_deref()
-                        != Some(event.process_instance_id.as_str())
-                    || session.lineage.as_ref() != Some(&protocol_lineage(lineage))
+                    || session.pi_occurrence.as_ref().is_none_or(|current| {
+                        current.process_instance_id != occurrence.process_instance_id
+                    })
+                    || session.lineage.as_ref() != Some(&lineage)
                     || session.agent_role != *agent_role;
-                session.started_at = Some(origin_at);
-                session.last_activity = occurred_at;
+                session.started_at.get_or_insert(origin_at);
                 session.ephemeral = false;
                 session.recovering = recovering;
-                session.process_instance_id = Some(event.process_instance_id.clone());
-                session.lineage = Some(protocol_lineage(lineage));
+                session.pi_occurrence = Some(occurrence);
+                session.lineage = Some(lineage);
                 session.agent_role = agent_role.clone();
                 changed
             }
             PiProtocolV2EventKind::SessionEnd { .. } => {
-                // An end from a superseded occurrence cannot touch the session
-                // another process now owns; a fold-created session claims no
-                // process, so a durably applied end still closes it.
-                if state.sessions.get(&key).is_some_and(|session| {
-                    session
-                        .process_instance_id
-                        .as_deref()
-                        .is_some_and(|process| process != event.process_instance_id)
-                }) {
-                    false
-                } else {
-                    // Remember the end even when the session is already gone:
-                    // its transcript stays inside the idle window for a while
-                    // and must not fold it back into a live agent.
-                    state.ended.insert(key.clone(), occurred_at);
-                    state.sessions.remove(&key).is_some()
-                }
+                state.close_pi_occurrence(key, occurrence, occurred_at)
             }
             PiProtocolV2EventKind::Lineage {
                 lineage,
                 agent_role,
             } => state.sessions.get_mut(&key).is_some_and(|session| {
-                if session.process_instance_id.as_deref()
-                    != Some(event.process_instance_id.as_str())
-                {
+                if session.pi_occurrence.as_ref().is_none_or(|current| {
+                    current.process_instance_id != occurrence.process_instance_id
+                        || occurrence.order_against(current) == Ordering::Less
+                }) {
                     return false;
                 }
                 let lineage = protocol_lineage(lineage);
                 let changed = advance(&mut session.last_activity, occurred_at)
                     || session.lineage.as_ref() != Some(&lineage)
                     || (agent_role.is_some() && session.agent_role != *agent_role);
+                session.pi_occurrence = Some(occurrence);
                 session.lineage = Some(lineage);
                 if agent_role.is_some() {
                     session.agent_role = agent_role.clone();
@@ -961,6 +1031,37 @@ impl LiveTracker {
             self.notify();
         }
         changed
+    }
+
+    /// Apply committed Pi closures from retained reconciliation, including ends
+    /// that never reached the live route.
+    // @lat: [[pi-live-session-tests#Pi Live Session Test Specs#Reporter End Tombstone]]
+    pub(crate) fn reconcile_pi_closed_occurrences(
+        &self,
+        occurrences: impl IntoIterator<Item = PiClosedOccurrence>,
+    ) {
+        let mut changed = false;
+        let mut state = self.state.lock().unwrap();
+        for row in occurrences {
+            let Some(closed_at) = DateTime::<Utc>::from_timestamp_millis(row.closed_at_ms) else {
+                continue;
+            };
+            let key = SessionKey {
+                provider: IntegrationProvider::Pi.as_str().to_owned(),
+                host: row.normalized_host,
+                session_id: row.session_id,
+            };
+            let occurrence = PiOccurrence {
+                process_instance_id: row.process_instance_id,
+                sequence: row.sequence,
+                occurred_at_ms: row.occurred_at_ms,
+            };
+            changed |= state.close_pi_occurrence(key, occurrence, closed_at);
+        }
+        drop(state);
+        if changed {
+            self.notify();
+        }
     }
 
     /// Remember reporter-announced ends restored from durable lifecycle, so a
@@ -988,13 +1089,15 @@ impl LiveTracker {
             if state
                 .sessions
                 .get(&key)
-                .is_some_and(|session| session.process_instance_id.is_none())
+                .is_some_and(|session| session.pi_occurrence.is_none())
             {
-                state.sessions.remove(&key);
-                changed = true;
+                changed |= state.remove_pi_session(&key);
             }
             if !state.sessions.contains_key(&key) {
-                state.ended.insert(key, ended_at);
+                state.ended.entry(key).or_insert(PiEnd {
+                    closed_at: ended_at,
+                    occurrence: None,
+                });
             }
         }
         drop(state);
@@ -1011,7 +1114,11 @@ impl LiveTracker {
         at: DateTime<Utc>,
     ) -> bool {
         self.mutate_pi_session(session_id, host, |session| {
-            if session.process_instance_id.as_deref() != Some(process_instance_id) {
+            if session
+                .pi_occurrence
+                .as_ref()
+                .is_none_or(|occurrence| occurrence.process_instance_id != process_instance_id)
+            {
                 return false;
             }
             let changed = session.recovering;
@@ -4318,7 +4425,7 @@ mod tests {
             // Neither field has a source on disk, so a folded session claims
             // neither rather than inventing one.
             assert!(!session.recovering);
-            assert_eq!(session.process_instance_id, None);
+            assert!(session.pi_occurrence.is_none());
         });
 
         // A model switch and the answers under it: the newest name wins and

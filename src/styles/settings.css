@@ -864,6 +864,51 @@
   overflow-wrap: anywhere;
 }
 
+/* ─── Context store ─── */
+.context-store-settings {
+  margin-top: 12px;
+}
+
+.context-store-figures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  margin: 0;
+  padding: 10px 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.context-store-figures dt {
+  color: var(--label);
+  font-size: 10px;
+}
+
+.context-store-figures dd {
+  margin: 2px 0 0;
+  color: var(--readout-bright);
+  font-variant-numeric: tabular-nums;
+}
+
+.context-store-settings form {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.context-store-source-ref {
+  width: 100px;
+  font-family: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.context-store-notice {
+  margin: 4px 4px 0;
+  color: var(--readout);
+  font-size: 11px;
+}
+
+.context-store-settings .settings-empty,
+.context-store-settings .confirm-dialog-error {
+  overflow-wrap: anywhere;
+}
+
 /* ─── Prose blocks (descriptive copy in tabs) ─── */
 .settings-prose {
   margin: 12px 4px;

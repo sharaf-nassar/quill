@@ -79,6 +79,7 @@ pub(crate) struct PiSpanEntry {
 pub(crate) enum PiSummaryKind {
     Compaction,
     BranchSummary,
+    Usage,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -447,7 +448,13 @@ pub(crate) fn parse_pi_session_records(
     let mut custom_messages = Vec::new();
     let mut skill_loads = Vec::new();
     let mut retained = 0usize;
-    for (source_ordinal, value) in records {
+    for (source_ordinal, mut value) in records {
+        // Pi extension messages can interleave text and large image blocks.
+        if value.get("type").and_then(Value::as_str) == Some("custom_message")
+            && let Some(content) = value.get_mut("content").filter(|v| v.is_array())
+        {
+            *content = Value::String(crate::sessions::pi_message_text(content));
+        }
         let loads = skills::extract_skill_loads(&value, &header.cwd);
         for load in &loads {
             retained = retained.saturating_add(
@@ -467,6 +474,7 @@ pub(crate) fn parse_pi_session_records(
                 "model_change"
                     | "compaction"
                     | "branch_summary"
+                    | "usage"
                     | "thinking_level_change"
                     | "session_info"
                     | "custom_message"
@@ -514,15 +522,15 @@ pub(crate) fn parse_pi_session_records(
                     model_changes.push(entry);
                 }
             }
-            Some(entry_type @ ("compaction" | "branch_summary")) => {
+            Some(entry_type @ ("compaction" | "branch_summary" | "usage")) => {
                 if let Ok(base) = PiSessionEntryBase::deserialize(&value) {
                     summary_entries.push(PiSummaryEntry {
                         base,
                         source_ordinal,
-                        kind: if entry_type == "compaction" {
-                            PiSummaryKind::Compaction
-                        } else {
-                            PiSummaryKind::BranchSummary
+                        kind: match entry_type {
+                            "compaction" => PiSummaryKind::Compaction,
+                            "branch_summary" => PiSummaryKind::BranchSummary,
+                            _ => PiSummaryKind::Usage,
                         },
                         value,
                     });

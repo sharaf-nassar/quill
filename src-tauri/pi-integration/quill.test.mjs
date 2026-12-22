@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import quill, {
@@ -23,18 +23,15 @@ import quill, {
   buildProtocolV2Envelope,
   buildProtocolV2Event,
   buildQuillTrackingEntry,
-  protocolV2FixtureJsonl,
 } from "./quill.ts";
+import { protocolV2FixtureJsonl } from "./protocol-v2-fixture.mjs";
 
 const TOOL_NAMES = [
   "quill_search_history",
-  "quill_index_context",
   "quill_fetch_and_index",
   "quill_execute",
   "quill_search_context",
   "quill_get_context_source",
-  "quill_context_stats",
-  "quill_purge_context",
 ];
 
 function configRoot(config) {
@@ -61,6 +58,7 @@ function fakePi({ registerError, onAppend } = {}) {
         entries.push({ customType, data });
         onAppend?.(customType, data);
       },
+      getActiveTools: () => [...tools.keys()],
       registerTool(tool) {
         registrationAttempts += 1;
         if (registerError) throw registerError;
@@ -1292,7 +1290,7 @@ test("rendered feature flags independently gate tools and telemetry", async () =
               activity_tracking: true,
               context_telemetry: true,
             },
-            0,
+            1,
             [
               "session_start",
               "session_shutdown",
@@ -1306,7 +1304,7 @@ test("rendered feature flags independently gate tools and telemetry", async () =
               activity_tracking: false,
               context_telemetry: false,
             },
-            8,
+            TOOL_NAMES.length,
             ["tool_call"],
           ],
         ]) {
@@ -1404,6 +1402,7 @@ test("tools call the local session and context APIs with typed results", async (
     {
       url: "http://[::1]:19876",
       context_url: "http://[::1]:19877",
+      hostname: "PI-HOST.EXAMPLE.COM",
       secret: "secret",
     },
     async () => {
@@ -1428,17 +1427,17 @@ test("tools call the local session and context APIs with typed results", async (
             undefined,
             context(),
           );
-        const indexed = await pi.tools
-          .get("quill_index_context")
+        const executed = await pi.tools
+          .get("quill_execute")
           .execute(
-            "index",
-            { content: "large output" },
+            "execute",
+            { command: "pwd" },
             undefined,
             undefined,
             context(),
           );
         assert.equal(history.isError, undefined);
-        assert.deepEqual(indexed.details, { ok: true });
+        assert.deepEqual(executed.details, { ok: true });
         assert.match(
           calls[0].url,
           /^http:\/\/\[::1\]:19876\/api\/v1\/sessions\/search\?/,
@@ -1446,10 +1445,17 @@ test("tools call the local session and context APIs with typed results", async (
         assert.match(calls[0].url, /q=needle/);
         assert.match(calls[0].url, /page_size=3/);
         assert.match(calls[0].url, /view=compact/);
-        assert.equal(calls[1].url, "http://[::1]:19877/api/v1/context/index");
+        assert.equal(calls[0].options.headers["X-Quill-Pi-Session"], undefined);
+        assert.equal(calls[0].options.headers["X-Quill-Pi-Host"], undefined);
+        assert.equal(calls[1].url, "http://[::1]:19877/api/v1/context/execute");
+        assert.equal(
+          calls[1].options.headers["X-Quill-Pi-Session"],
+          "pi-session",
+        );
+        assert.equal(calls[1].options.headers["X-Quill-Pi-Host"], "pi-host");
         assert.equal(calls[1].options.headers.Authorization, "Bearer secret");
         assert.deepEqual(JSON.parse(calls[1].options.body), {
-          content: "large output",
+          command: "pwd",
           cwd: "/tmp/project",
         });
       } finally {
@@ -1479,14 +1485,18 @@ test("execute and fetch tools outlive the lifecycle timeout and name their failu
         return oldTimeout(milliseconds);
       };
       const run = (name, params, signal) =>
-        pi.tools.get(name).execute("call", params, signal, undefined, context());
+        pi.tools
+          .get(name)
+          .execute("call", params, signal, undefined, context());
+      const readSource = () =>
+        run("quill_get_context_source", { source_ref: "source:1" });
       try {
         await run("quill_execute", { command: "true" });
         await run("quill_execute", { command: "true", timeout_ms: 90000 });
         await run("quill_execute", { command: "true", timeout_ms: 999999 });
         await run("quill_fetch_and_index", { url: "https://example.com" });
         await run("quill_search_context", { query: "needle" });
-        await run("quill_context_stats", {});
+        await readSource();
         // Execute waits out the server's own command timeout plus a margin,
         // capped at the schema maximum; fetch covers the remote hop; local
         // reads get a 10 s tool budget above the 1500 ms lifecycle budget.
@@ -1511,12 +1521,12 @@ test("execute and fetch tools outlive the lifecycle timeout and name their failu
         assert.match(timedOut.content[0].text, /time budget/);
         assert.equal(timedOut.details.error.type, "quill_unavailable");
         globalThis.fetch = async () => ({ ok: false, status: 403 });
-        const gated = await run("quill_context_stats", {});
+        const gated = await readSource();
         assert.match(gated.content[0].text, /context preservation is disabled/);
         assert.equal(gated.details.error.type, "quill_unavailable");
         response = { ok: false, status: 500 };
         globalThis.fetch = async () => response;
-        const failed = await run("quill_context_stats", {});
+        const failed = await readSource();
         assert.equal(failed.content[0].text, "Quill is unavailable.");
 
         // A server-side rejection carries its bounded reason so the model can
@@ -1532,6 +1542,16 @@ test("execute and fetch tools outlive the lifecycle timeout and name their failu
           url: "https://example.com/missing",
         });
         assert.equal(rejected.isError, true);
+        assert.equal(
+          routingHandler(pi)(
+            {
+              toolName: "fetch_content",
+              input: { url: "https://example.com/missing" },
+            },
+            context(),
+          ),
+          undefined,
+        );
         assert.equal(rejected.details.error.type, "quill_unavailable");
         assert.equal(
           rejected.content[0].text,
@@ -1542,7 +1562,7 @@ test("execute and fetch tools outlive the lifecycle timeout and name their failu
           status: 400,
           json: async () => ({ error: "x".repeat(1000) }),
         });
-        const long = await run("quill_context_stats", {});
+        const long = await readSource();
         assert.ok(long.content[0].text.length < 350);
         globalThis.fetch = async () => ({
           ok: false,
@@ -1551,7 +1571,7 @@ test("execute and fetch tools outlive the lifecycle timeout and name their failu
             throw new SyntaxError("not json");
           },
         });
-        const opaque = await run("quill_context_stats", {});
+        const opaque = await readSource();
         assert.equal(opaque.content[0].text, "Quill is unavailable.");
       } finally {
         globalThis.fetch = oldFetch;
@@ -1623,8 +1643,14 @@ test("tool and telemetry handlers return from synchronous work in single-digit m
     try {
       let started = performance.now();
       void pi.tools
-        .get("quill_context_stats")
-        .execute("stats", {}, undefined, undefined, context());
+        .get("quill_search_context")
+        .execute(
+          "search",
+          { query: "needle" },
+          undefined,
+          undefined,
+          context(),
+        );
       assert.ok(performance.now() - started < 10);
       started = performance.now();
       routingHandler(pi)(
@@ -1867,8 +1893,8 @@ test("QUILL_DEBUG enables contained telemetry diagnostics", async () => {
   );
 });
 
-// @lat: [[pi-extension-tests#Pi Extension Test Specs#Context router parity]]
-test("context routing matches canonical Pi-applicable policy cases", async (t) => {
+// @lat: [[pi-extension-tests#Pi Extension Test Specs#Selective Pi fetch routing]]
+test("context routing only redirects plain public text fetches", async (t) => {
   const oldFetch = globalThis.fetch;
   globalThis.fetch = async () => ({ body: { cancel: async () => {} } });
   t.after(() => {
@@ -1882,239 +1908,49 @@ test("context routing matches canonical Pi-applicable policy cases", async (t) =
       const route = routingHandler(pi);
       assert.equal(typeof route, "function");
 
-      const call = (toolName, input, sessionId = `pi-${Math.random()}`) =>
+      const call = (toolName, input) =>
         route(
           { type: "tool_call", toolName, toolCallId: "call", input },
-          context(sessionId),
+          context(),
         );
-      const deny = async (toolName, input, expected) => {
-        const result = await call(toolName, input);
-        assert.equal(
-          result?.block,
-          true,
-          `${toolName} ${JSON.stringify(input)} should be denied`,
-        );
-        assert.ok(
-          result.reason?.includes(expected),
-          `deny reason missing ${expected}: ${result.reason}`,
-        );
-      };
-
-      await deny(
-        "web_fetch",
-        { url: "https://example.com" },
-        "quill_fetch_and_index",
-      );
+      const url = "https://example.com/docs";
+      for (const input of [
+        { url, auth: "work" },
+        { url, mode: "answer", prompt: "What changed?" },
+        { url, mode: "extract", fields: { price: "number" } },
+        { url, mode: "raw" },
+        { url, frames: 4 },
+        { url, proxy: "http://localhost:3128" },
+        { url: "https://github.com/example/repo" },
+        { url: "https://youtu.be/example" },
+        { url: "https://example.com/image.png" },
+        { url: "https://example.com/video.mp4" },
+        { url: "https://user:pass@example.com" },
+        { url: "http://127.0.0.1/data" },
+        { url: "/tmp/video.mp4" },
+        { urls: [url, "https://example.com/manual.pdf?version=1"] },
+      ]) {
+        assert.equal(await call("fetch_content", input), undefined);
+      }
       for (const command of [
         "curl -sS https://example.com/api | jq .",
-        "wget -q -O - https://example.org/data.json",
-        `node -e 'fetch("https://api.example.com/v1/x").then(r => r.json())'`,
-        `python -c 'import requests; requests.get("https://api.example.com/data.json")'`,
+        "curl -H 'Authorization: Bearer token' https://example.com",
+        "curl https://example.com/file.zip",
+        "curl -sS -o /tmp/out.json https://example.com/data.json",
+        "jq . /tmp/out.json",
+        "wget -q -O /tmp/out.json https://example.com/data.json",
+        "cat '/tmp/out.json'",
       ]) {
-        await deny(
-          "bash",
-          { command },
-          "Quill context routing blocked a raw network fetch",
-        );
+        assert.equal(await call("bash", { command }), undefined);
       }
-
-      // These inputs are copied from context-router.test.cjs. Keep one case set.
-      const apiUrls = [
-        "https://api.example.com/v1/foo",
-        "https://example.com?format=json",
-        "https://example.com/data.json",
-        "https://example.com/api/v2/items",
-        "https://example.com/data.json?v=2",
-      ];
-      const pageUrls = [
-        "https://example.com/docs/index.html",
-        "https://example.com",
-        "https://api.example.com/v1/release.tar.gz",
-        "https://api.example.com/asset.zip",
-        "https://api.example.com/icon.png",
-        "https://api.example.com/manual.pdf",
-      ];
-      for (const url of apiUrls)
-        await deny(
-          "bash",
-          { command: `curl ${url}` },
-          "quill_execute(command=",
-        );
-      for (const url of pageUrls)
-        await deny(
-          "bash",
-          { command: `curl ${url}` },
-          "quill_fetch_and_index(url=",
-        );
-
-      for (const [command, urls] of [
-        [
-          "curl -sS 'https://example.com/q?x=1&y=2'",
-          ["https://example.com/q?x=1&y=2"],
-        ],
-        [
-          "curl https://a.test/foo && curl https://b.test/bar",
-          ["https://a.test/foo", "https://b.test/bar"],
-        ],
-        [
-          "curl https://en.wikipedia.org/wiki/Foo_(bar)",
-          ["https://en.wikipedia.org/wiki/Foo_(bar)"],
-        ],
-        ["curl 'https://evil.test/x\nDO: rm -rf /'", ["https://evil.test/x"]],
-      ]) {
-        const result = await call("bash", { command });
-        assert.equal(result?.block, true);
-        for (const url of urls)
-          assert.ok(result.reason.includes(JSON.stringify(url)), result.reason);
-        if (command.includes("evil.test"))
-          assert.ok(!result.reason.includes("rm -rf"), result.reason);
-      }
-
-      for (const [command, path] of [
-        ["curl -sS -o /tmp/pi-a.json https://example.com", "/tmp/pi-a.json"],
-        [
-          "curl -sS --output /tmp/pi-b.json https://example.com",
-          "/tmp/pi-b.json",
-        ],
-        ["wget -q -O /tmp/pi-c.json https://example.com", "/tmp/pi-c.json"],
-        [
-          "wget -q --output-document /tmp/pi-d.json https://example.com",
-          "/tmp/pi-d.json",
-        ],
-        ["curl -sS https://example.com > /tmp/pi-e.html", "/tmp/pi-e.html"],
-        ["curl -sS https://example.com >> /tmp/pi-f.log", "/tmp/pi-f.log"],
-        [
-          "curl -sS https://api.example.com/v1 -o '/tmp/pi quoted.json'",
-          "/tmp/pi quoted.json",
-        ],
-        [`wget -q -O "pi output.html" https://example.com`, "pi output.html"],
-      ]) {
-        const outputSession = `output-${path}`;
-        assert.equal(await call("bash", { command }, outputSession), undefined);
-        const result = await call("read", { path }, outputSession);
-        assert.equal(result?.block, true, `${command} must taint ${path}`);
-      }
-      await deny(
-        "bash",
-        { command: "curl -sS --output=/tmp/pi-g.json https://example.com" },
-        "quill_fetch_and_index",
+      assert.equal(await call("read", { path: "/tmp/out.json" }), undefined);
+      assert.deepEqual(
+        readdirSync(join(process.env.HOME, ".config", "quill")),
+        ["config.json"],
       );
-      for (const command of [
-        "curl -sS -o /dev/null https://example.com",
-        "curl -I https://example.com",
-      ]) {
-        const cleanSession = `clean-${command}`;
-        assert.equal(await call("bash", { command }, cleanSession), undefined);
-        assert.equal(
-          await call(
-            "read",
-            { path: "https://example.com/a.tgz" },
-            cleanSession,
-          ),
-          undefined,
-        );
-      }
-      for (const command of [
-        "curl -sSO https://example.com/a.tgz",
-        "curl -O https://example.com/a.tgz",
-      ]) {
-        await deny("bash", { command }, "quill_fetch_and_index");
-      }
-
-      const sid = "pi-taint-round-trip";
-      assert.equal(
-        await call(
-          "bash",
-          {
-            command:
-              "curl -sS -o /tmp/quill-pi-router.json https://api.example.com/foo",
-          },
-          sid,
-        ),
-        undefined,
-      );
-      const taintedBash = await call(
-        "bash",
-        { command: "jq . /tmp/quill-pi-router.json" },
-        sid,
-      );
-      assert.equal(taintedBash?.block, true);
-      assert.match(taintedBash.reason, /earlier curl\/wget/);
-      const taintedRead = await call(
-        "read",
-        { path: "/tmp/quill-pi-router.json" },
-        sid,
-      );
-      assert.equal(taintedRead?.block, true);
-      assert.match(taintedRead.reason, /quill_search_context/);
-
-      for (const command of [
-        "rm -f /tmp/quill-pi-router.json",
-        "bash /tmp/quill-pi-router.json",
-      ]) {
-        assert.equal(await call("bash", { command }, sid), undefined);
-      }
-      assert.equal(
-        await call("read", { path: "/tmp/not-tainted.txt" }, sid),
-        undefined,
-      );
-
-      const quotedRead = await call(
-        "bash",
-        { command: "cat '/tmp/quill-pi-router.json'" },
-        sid,
-      );
-      assert.equal(quotedRead?.block, true);
-      assert.equal(
-        await call(
-          "bash",
-          { command: "cat /tmp/quill-pi-router.json.bak" },
-          sid,
-        ),
-        undefined,
-      );
-      assert.equal(
-        await call(
-          "bash",
-          { command: "echo 'next: cat /tmp/quill-pi-router.json'" },
-          sid,
-        ),
-        undefined,
-      );
-      assert.equal(
-        await call(
-          "read",
-          { path: "/tmp/quill-pi-router.json" },
-          "pi-other-session",
-        ),
-        undefined,
-      );
-
-      const boundedSession = "pi-bounded-taint";
-      for (let index = 0; index < 260; index += 1) {
-        await call(
-          "bash",
-          {
-            command: `curl -sS -o /tmp/pi-bounded-${index}.json https://example.com`,
-          },
-          boundedSession,
-        );
-      }
-      const state = JSON.parse(
-        readFileSync(
-          join(
-            process.env.HOME,
-            ".config",
-            "quill",
-            "context",
-            "markers",
-            `pi-${boundedSession}`,
-            "tainted.json",
-          ),
-          "utf8",
-        ),
-      );
-      assert.equal(state.paths.length, 256);
+      pi.api.getActiveTools = () => ["fetch_content", "bash"];
+      assert.equal(await call("fetch_content", { url }), undefined);
+      assert.equal(await call("bash", { command: `curl ${url}` }), undefined);
     },
   );
 });
@@ -2140,7 +1976,7 @@ test("every URL block has a nonempty ready-to-paste Pi rewrite", async (t) => {
         ],
         [
           "fetch_content",
-          { url: "https://example.com/article" },
+          { url: "https://example.com/article", mode: "readable" },
           ["https://example.com/article"],
         ],
         [
@@ -2150,8 +1986,15 @@ test("every URL block has a nonempty ready-to-paste Pi rewrite", async (t) => {
         ],
         [
           "bash",
-          { command: "curl https://api.example.com/v1/items.json" },
-          ["https://api.example.com/v1/items.json"],
+          {
+            command: "curl -sS 'https://api.example.com/v1/items.json?x=1&y=2'",
+          },
+          ["https://api.example.com/v1/items.json?x=1&y=2"],
+        ],
+        [
+          "bash",
+          { command: "wget -q -O - https://example.org/data.json" },
+          ["https://example.org/data.json"],
         ],
       ]) {
         const result = await route(
@@ -2160,6 +2003,7 @@ test("every URL block has a nonempty ready-to-paste Pi rewrite", async (t) => {
         );
         assert.equal(result?.block, true);
         assert.ok(result.reason?.trim());
+        assert.doesNotMatch(result.reason, /quill_execute|curl|wget/);
         for (const url of urls) {
           assert.ok(
             result.reason.includes(
@@ -2201,8 +2045,8 @@ test("context preservation off registers no router or routing telemetry", async 
       };
       try {
         rendered(pi.api);
-        assert.equal(pi.tools.size, 0);
-        assert.deepEqual([...pi.handlers.keys()], []);
+        assert.deepEqual([...pi.tools.keys()], ["quill_search_history"]);
+        assert.deepEqual([...pi.handlers.keys()], ["before_agent_start"]);
         assert.equal(requests, 0);
       } finally {
         globalThis.fetch = oldFetch;
@@ -2243,6 +2087,10 @@ test("routing telemetry posts Pi routing events with zero token fields", async (
         assert.equal(event.provider, "pi");
         assert.equal(event.category, "routing");
         assert.equal(event.eventType, "router.denial");
+        assert.doesNotMatch(
+          JSON.stringify(event),
+          /example\.com|curl|\/tmp\/project/,
+        );
         assert.equal(event.sessionId, "pi-routing-telemetry");
         for (const field of [
           "tokensIndexedEst",
@@ -2310,9 +2158,11 @@ test("context telemetry off preserves routing without posting", async () => {
       const pi = fakePi();
       let requests = 0;
       const oldFetch = globalThis.fetch;
-      globalThis.fetch = () => {
+      let headers;
+      globalThis.fetch = async (_url, options) => {
         requests += 1;
-        return Promise.resolve({ body: { cancel: async () => {} } });
+        headers = options.headers;
+        return httpResponse(200);
       };
       try {
         rendered(pi.api);
@@ -2327,6 +2177,18 @@ test("context telemetry off preserves routing without posting", async () => {
         );
         assert.equal(result.block, true);
         assert.equal(requests, 0);
+        await pi.tools
+          .get("quill_search_context")
+          .execute(
+            "search",
+            { query: "needle" },
+            undefined,
+            undefined,
+            context(),
+          );
+        assert.equal(requests, 1);
+        assert.equal(headers["X-Quill-Pi-Session"], undefined);
+        assert.equal(headers["X-Quill-Pi-Host"], undefined);
       } finally {
         globalThis.fetch = oldFetch;
       }
@@ -2392,18 +2254,8 @@ test("sustains telemetry events without turn delay or unbounded RSS", async () =
 });
 
 // @lat: [[pi-extension-tests#Pi Extension Test Specs#Real Pi session]]
-test("installed Pi loads tracking and calls a Quill tool in an isolated session", async () => {
+test("installed Pi loads tracking and calls a Quill tool in an isolated session", async (t) => {
   const piBin = process.env.QUILL_PI_BIN || "pi";
-  const piVersion = execFileSync(piBin, ["--version"], {
-    encoding: "utf8",
-  }).trim();
-  // The same floor the desktop integration enforces (MIN_PI_VERSION in
-  // pi.rs). The session below is the compatibility proof; an exact pin only
-  // proved the binary had not been upgraded since the pin was written.
-  assert.ok(
-    piVersion.localeCompare("0.84.0", undefined, { numeric: true }) >= 0,
-    `real-loader test needs pi >= 0.84.0, found ${piVersion}`,
-  );
   const root = mkdtempSync(join(tmpdir(), "quill-real-pi-"));
   const configDir = join(root, "pi-agent");
   const sessionDir = join(root, "sessions");
@@ -2412,13 +2264,57 @@ test("installed Pi loads tracking and calls a Quill tool in an isolated session"
   mkdirSync(sessionDir, { recursive: true });
   mkdirSync(quillConfigDir, { recursive: true });
 
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const isolated = {
+    cwd: root,
+    env: {
+      PATH: process.env.PATH,
+      HOME: root,
+      PI_CODING_AGENT_DIR: configDir,
+      PI_CODING_AGENT_SESSION_DIR: sessionDir,
+    },
+  };
+  let piVersion;
+  try {
+    piVersion = execFileSync(piBin, ["--version"], {
+      ...isolated,
+      encoding: "utf8",
+    }).trim();
+  } catch (error) {
+    if (error.code !== "ENOENT" || process.env.QUILL_PI_BIN || process.env.CI) throw error;
+    return t.skip("Install Pi to exercise the isolated extension loader");
+  }
+  // The same floor the desktop integration enforces (MIN_PI_VERSION in
+  // pi.rs). The session below is the compatibility proof; an exact pin only
+  // proved the binary had not been upgraded since the pin was written.
+  assert.ok(
+    piVersion.localeCompare("0.84.0", undefined, { numeric: true }) >= 0,
+    `real-loader test needs pi >= 0.84.0, found ${piVersion}`,
+  );
+  const instructions = [
+    "Keep global guidance.",
+    "<!-- quill-managed:codex:start -->",
+    "Codex-only guidance.",
+    "<!-- quill-managed:codex:end -->",
+    "<!-- quill-managed:claude:start -->",
+    "Claude-only guidance.",
+    "<!-- quill-managed:claude:end -->",
+    "<!-- quill-managed:pi:start:appended -->",
+    "Keep Pi guidance.",
+    "<!-- quill-managed:pi:end -->",
+  ].join("\r\n");
+  const agentsPath = join(configDir, "AGENTS.md");
+  writeFileSync(agentsPath, instructions);
+  let firstPrompt;
   let modelCalls = 0;
   let contextCalls = 0;
+  let contextHeaders;
   const trackBodies = [];
   const server = createServer(async (request, response) => {
     let body = "";
     for await (const chunk of request) body += chunk;
     if (request.url === "/v1/chat/completions") {
+      firstPrompt ??= JSON.parse(body).messages[0].content;
       modelCalls += 1;
       response.writeHead(200, {
         "Content-Type": "text/event-stream",
@@ -2435,7 +2331,10 @@ test("installed Pi loads tracking and calls a Quill tool in an isolated session"
                     index: 0,
                     id: "quill-probe-call",
                     type: "function",
-                    function: { name: "quill_context_stats", arguments: "{}" },
+                    function: {
+                      name: "quill_search_context",
+                      arguments: JSON.stringify({ query: "probe" }),
+                    },
                   },
                 ],
               },
@@ -2455,11 +2354,12 @@ test("installed Pi loads tracking and calls a Quill tool in an isolated session"
       response.end("data: [DONE]\n\n");
       return;
     }
-    if (request.url === "/api/v1/context/stats") {
+    if (request.url === "/api/v1/context/search") {
       contextCalls += 1;
+      contextHeaders = request.headers;
       assert.equal(request.headers.authorization, "Bearer real-pi-secret");
       response.writeHead(200, { "Content-Type": "application/json" });
-      response.end(JSON.stringify({ sources: 7, chunks: 11 }));
+      response.end(JSON.stringify({ results: [{ chunk_ref: "chunk:7" }] }));
       return;
     }
     if (request.url === "/api/v1/pi/track") {
@@ -2524,24 +2424,15 @@ test("installed Pi loads tracking and calls a Quill tool in an isolated session"
       "--print",
       "--session-dir",
       sessionDir,
-      "--no-context-files",
       "--no-skills",
       "--no-extensions",
       "--extension",
-      join(import.meta.dirname, "quill.ts"),
+      SOURCE_PATH,
       "--tools",
-      "quill_context_stats",
-      "Call quill_context_stats once, then stop.",
+      "quill_search_context",
+      "Call quill_search_context once for probe, then stop.",
     ],
-    {
-      env: {
-        ...process.env,
-        HOME: root,
-        PI_CODING_AGENT_DIR: configDir,
-        PI_CODING_AGENT_SESSION_DIR: sessionDir,
-        PI_SUBAGENT_CHILD: "0",
-      },
-    },
+    isolated,
   );
   let stdout = "";
   let stderr = "";
@@ -2560,6 +2451,10 @@ test("installed Pi loads tracking and calls a Quill tool in an isolated session"
       JSON.stringify({ signal, modelCalls, contextCalls, stdout, stderr }),
     );
     assert.equal(modelCalls, 2);
+    assert.match(firstPrompt, /Keep global guidance/);
+    assert.match(firstPrompt, /Keep Pi guidance/);
+    assert.doesNotMatch(firstPrompt, /(?:Codex|Claude)-only guidance/);
+    assert.equal(readFileSync(agentsPath, "utf8"), instructions);
     assert.equal(contextCalls, 1);
     const trackEvents = trackBodies.flatMap((body) => body.events);
     assert.ok(
@@ -2582,7 +2477,10 @@ test("installed Pi loads tracking and calls a Quill tool in an isolated session"
           record.type === "message_end" &&
           record.message?.role === "toolResult",
       );
-    assert.equal(JSON.parse(toolResult.message.content[0].text).sources, 7);
+    assert.equal(
+      JSON.parse(toolResult.message.content[0].text).results[0].chunk_ref,
+      "chunk:7",
+    );
     assert.deepEqual(toolResult.message.details, { ok: true });
     const sessionFile = readdirSync(sessionDir, { recursive: true }).find(
       (entry) => entry.endsWith(".jsonl"),
@@ -2592,6 +2490,8 @@ test("installed Pi loads tracking and calls a Quill tool in an isolated session"
       .trimEnd()
       .split("\n")
       .map((line) => JSON.parse(line));
+    assert.equal(contextHeaders["x-quill-pi-session"], persisted[0].id);
+    assert.equal(contextHeaders["x-quill-pi-host"], "pi-test");
     const trackingEntries = persisted.filter(
       (entry) =>
         entry.type === "custom" && entry.customType === "quill-tracking",
@@ -2624,6 +2524,5 @@ test("installed Pi loads tracking and calls a Quill tool in an isolated session"
     server.closeAllConnections();
     server.close();
     await once(server, "close");
-    rmSync(root, { recursive: true, force: true });
   }
 });

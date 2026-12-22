@@ -339,6 +339,7 @@ pub(crate) struct TranscriptAnalyticsSnapshot {
 
 #[derive(Clone, Debug)]
 pub(crate) struct PiPersistedEvidence {
+    pub(crate) header_at_ms: Option<i64>,
     pub(crate) lifecycle: Option<PiPersistedLifecycle>,
     pub(crate) receipts: Vec<PiPersistedReceipt>,
     pub(crate) usage: Vec<PiPersistedUsage>,
@@ -2659,17 +2660,20 @@ fn build_pi_persisted_evidence(
                         .ok_or(TranscriptAnalyticsError::PiSourceIdentity)
                 })
                 .transpose()?,
-            crate::pi_session::PiSummaryKind::BranchSummary => None,
+            crate::pi_session::PiSummaryKind::BranchSummary
+            | crate::pi_session::PiSummaryKind::Usage => None,
+        };
+        // Standalone usage (such as a cache warm) is neither a turn nor a compaction.
+        let (observation_kind, prefix) = if entry.kind == crate::pi_session::PiSummaryKind::Usage {
+            (ObservationKind::Token, "pi_usage_v1")
+        } else {
+            (ObservationKind::Summary, "pi_summary_v1")
         };
         usage.push(PiPersistedUsage {
-            source_record_key: format!(
-                "pi_summary_v1:{}:{}",
-                session.header.id.len(),
-                entry.base.id
-            ),
+            source_record_key: format!("{prefix}:{}:{}", session.header.id.len(), entry.base.id),
             source_ordinal: i64::try_from(entry.source_ordinal)
                 .map_err(|_| TranscriptAnalyticsError::PiSourceIdentity)?,
-            observation_kind: ObservationKind::Summary,
+            observation_kind,
             turn_id: entry.base.id.clone(),
             timestamp: entry.base.timestamp.clone(),
             observed_at_ms: pi_timestamp_ms(&entry.base.timestamp)?,
@@ -2695,6 +2699,7 @@ fn build_pi_persisted_evidence(
     usage.sort_by_key(|row| row.source_ordinal);
 
     Ok(PiPersistedEvidence {
+        header_at_ms: pi_timestamp_ms(&session.header.timestamp).ok(),
         lifecycle,
         receipts,
         usage,
@@ -5700,6 +5705,7 @@ mod tests {
         emptied.skill_usages.clear();
         emptied.hook_invocations.clear();
         emptied.pi_evidence = Some(PiPersistedEvidence {
+            header_at_ms: None,
             lifecycle: None,
             receipts: Vec::new(),
             usage: Vec::new(),

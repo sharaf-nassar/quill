@@ -302,6 +302,10 @@ pub(crate) fn start(app: tauri::AppHandle) {
             } else {
                 let roots = crate::sessions::enumerate_retained_jsonl_source_roots();
                 sync_search_index(&scan_app, &roots);
+                match crate::get_storage() {
+                    Ok(storage) => reconcile_pi_closed_occurrences(&scan_app, storage),
+                    Err(error) => log::warn!("Pi lifecycle reconciliation unavailable: {error}"),
+                }
             }
         });
     });
@@ -525,6 +529,17 @@ fn sweep_live_tracker(app: &tauri::AppHandle) {
     }
 }
 
+fn reconcile_pi_closed_occurrences(app: &tauri::AppHandle, storage: &crate::storage::Storage) {
+    if let Some(tracker) = live_tracker(app) {
+        match storage.load_pi_recently_closed_occurrences() {
+            Ok(occurrences) => tracker.reconcile_pi_closed_occurrences(occurrences),
+            Err(error) => {
+                log::warn!("Transcript watcher Pi closure reconciliation failed: {error}")
+            }
+        }
+    }
+}
+
 /// Sources whose mtime advanced past `watermark`, from an inventory already
 /// enumerated for this pass.
 fn changed_sources_since(
@@ -668,6 +683,7 @@ fn reconcile_all(app: &tauri::AppHandle, watermark: std::time::SystemTime) {
                 inventory = Some(roots.to_vec());
             },
         );
+        reconcile_pi_closed_occurrences(app, storage);
         // Search's changed-source path enters live transcript reconciliation,
         // so run it only after the inventory-to-prune permit is released.
         if let Some(roots) = inventory {

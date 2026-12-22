@@ -14,7 +14,7 @@ Tool output retains its existing 10 KiB preview, oversized tool details remain a
 
 V3 parsing retains native message, model-change, and summary evidence with original source order.
 
-Headers and entries preserve identity, cwd, timestamps, ids, parent links, model values, and usage needed by indexing and snapshots. Compaction and branch-summary entries keep their exact JSON value for retained analytics without becoming conversation messages. `thinking_level_change` entries retain their `thinkingLevel` and source ordinal, `session_info` entries retain every observed name with its ordinal so the last one can win, and `custom_message` entries retain their `customType`, content, and ordinal; `pi_session::tests::parses_v3_header_and_message_entries` pins those shapes.
+Headers and entries preserve identity, cwd, timestamps, ids, parent links, model values, and usage needed by indexing and snapshots. Compaction, branch-summary and standalone `usage` entries keep their JSON values for retained analytics without becoming conversation messages. `thinking_level_change` entries retain their `thinkingLevel` and source ordinal, `session_info` entries retain every observed name with its ordinal so the last one can win, and `custom_message` entries retain their `customType`, content, and ordinal; `pi_session::tests::parses_v3_header_and_message_entries` covers the original string form. For array content, [[src-tauri/src/sessions.rs#pi_message_text]] joins text blocks in order with newlines and drops image data.
 
 ## Retained Thinking Event Classification
 
