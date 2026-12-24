@@ -155,7 +155,7 @@ const PI_SESSIONS_DIR_ENV: &str = "QUILL_PI_SESSIONS_DIR";
 
 static BANNER: Once = Once::new();
 
-fn demo_mode_active() -> bool {
+pub fn demo_mode_active() -> bool {
     std::env::var(DEMO_MODE_ENV).ok().as_deref() == Some("1")
 }
 

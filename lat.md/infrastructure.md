@@ -476,7 +476,7 @@ Rust crate dependencies grouped by role. Full list in `src-tauri/Cargo.toml`.
 
 `@tauri-apps/api` and `@tauri-apps/cli` are pinned to their minor (`~2.11.x`) rather than carried on a caret. Tauri refuses to start when the npm API and the Rust crate differ on major/minor, so a caret range is a trap: any unrelated `npm install` can resolve the API forward while `Cargo.lock` stays put, and the next `tauri dev` fails with a version-mismatch error that names no cause. Installing `tauri-plugin-opener`'s JS binding — which requires `@tauri-apps/api ^2.11.0` — did exactly that against a 2.10.3 crate. The three move together deliberately: bump the crate with `cargo update -p tauri --precise`, then the two npm pins to match.
 
-**Utilities**: serde/serde_json, chrono, base64, sha2, similar 2, regex, walkdir, dirs, nix (unix only), sentry 0.34 (default-features off, with `backtrace`/`contexts`/`panic`/`reqwest`/`rustls`) for the [[features#Crash Reporting]] backend half.
+**Utilities**: serde/serde_json, chrono, base64, sha2, similar 2, regex, walkdir, dirs, nix (unix only), sentry 0.34 (default-features off, with `backtrace`/`contexts`/`panic`/`reqwest`/`rustls`) for the [[features#Crash Reporting]] backend half. auto-launch 0.6 writes the login autostart entry for [[features#Features#Start on Boot]].
 
 **Dev-only**: serial_test 3 — used by [[src-tauri/src/data_paths.rs]] tests to serialize global env-var mutation across the three behavioral cases for each resolver (data dir, Claude projects dir, Codex sessions dir) so concurrent test threads don't race.
 

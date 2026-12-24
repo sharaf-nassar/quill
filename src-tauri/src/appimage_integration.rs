@@ -91,6 +91,14 @@ fn read_decision() -> Option<String> {
     storage.get_setting(INTEGRATION_KEY).ok().flatten()
 }
 
+/// The AppImage at the integration target, when one exists. Checked on disk
+/// rather than through the recorded decision because `install.sh` lands the
+/// image there before any decision is made.
+pub fn integrated_appimage() -> Option<PathBuf> {
+    let appimage = target_paths(&dirs::home_dir()?).appimage;
+    is_regular_file_nofollow(&appimage).then_some(appimage)
+}
+
 /// Persist the integration decision and (optionally) the integrated path.
 ///
 /// Returns `Err` if the settings write fails, so callers that must keep the
@@ -619,6 +627,8 @@ pub fn integrate() -> Result<(), String> {
     let integrated_path = targets.appimage.to_string_lossy().to_string();
     write_decision(STATE_DONE, Some(&integrated_path))?;
     log::info!("AppImage integrated at {integrated_path}");
+    // An enabled start-on-boot entry still names the original download.
+    crate::autostart::sync();
     Ok(())
 }
 

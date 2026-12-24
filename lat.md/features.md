@@ -600,6 +600,38 @@ Both the persisted default and the reset-to-defaults value are off, so no transp
 
 The preference moved from `crash_reporting.enabled` to `crash_reporting.opt_in`, and the abandoned key is never read again: [[src-tauri/src/lib.rs#persist_runtime_settings]] writes every runtime field on any save, so a `true` under the old key records the previous default-on behavior rather than a user's decision to transmit. An upgraded install therefore starts off and must opt in again. `RuntimeSettings::default()` ([[src-tauri/src/models.rs]]) and `RUNTIME_SETTINGS_DEFAULTS` ([[src/hooks/useRuntimeSettings.ts]]) both carry `false`, which also keeps the General tab's Reset control from re-enabling reporting.
 
+## Start on Boot
+
+Quill launches when the user logs in, on Linux and macOS, unless they turn off the "Start on boot" toggle in the General settings tab. It is on by default, including for installs that predate the option.
+
+### OS entry
+
+[[src-tauri/src/autostart.rs]] drives the `auto-launch` crate, which owns the entry: `~/.config/autostart/Quill.desktop` on Linux and the `~/Library/LaunchAgents/Quill.plist` LaunchAgent on macOS.
+
+The LaunchAgent mode is pinned because an AppleScript login item triggers a System Events automation prompt. The entry is the only on/off state, so nothing is persisted for it and Reset to defaults leaves it alone. "Enabled" means the entry exists and, on Linux, that [[src-tauri/src/autostart.rs#disabled_in_place]] finds no `Hidden=true` or `*Autostart-enabled=false` flag: XFCE, Cinnamon, and MATE session tools switch an entry off that way instead of deleting it. A background item disabled in macOS System Settings is not detectable and still reads as enabled, and the crate writes to `~/.config/autostart` regardless of `XDG_CONFIG_HOME`.
+
+[[src-tauri/src/autostart.rs#launch_path]] picks the executable: the running binary, or for an AppImage `$APPIMAGE` (its `current_exe` is a per-run mount), preferring the copy at the integration target reported by [[src-tauri/src/appimage_integration.rs#integrated_appimage]] because the integration dialog tells the user the original download can be deleted. That helper checks the file on disk, not the recorded decision, since `install.sh` lands the image there before any decision exists.
+
+### Managed builds
+
+[[src-tauri/src/autostart.rs#manages_entry]] limits the feature to packaged Linux and macOS builds running against the user's real profile; everywhere else both commands error and sync is a no-op.
+
+`tauri::is_dev()` excludes `tauri dev` and plain `cargo build` binaries, which would point the installed app's entry at a build directory. `QUILL_DEMO_MODE=1` is excluded because a demo starts from an empty database and would re-apply the default over an opt-out. Windows is excluded as out of scope: the crate's default mode there tries a machine-wide registry key first.
+
+### Default and path refresh
+
+[[src-tauri/src/autostart.rs#sync]] applies the default once and keeps an enabled entry pointing at the app.
+
+The `autostart.default_applied` setting is absent until the first managed launch. While it is absent a missing entry is created; the marker is written only after that succeeds, so a failure retries on the next launch. The marker is read through `get_settings` because `get_setting` reports a failed read as absent, which would re-apply the default. An enabled entry is rewritten on every sync with the current launch path, healing a moved app bundle or AppImage. An entry that is missing after the marker exists, or that the desktop disabled in place, is left untouched, so an opt-out is never reversed.
+
+Sync runs on the blocking pool from the post-startup task ahead of [[src-tauri/src/lib.rs#maybe_prompt_appimage_integration]], and again at the end of [[src-tauri/src/appimage_integration.rs#integrate]] so an accepted integration repoints the entry from the download to the integrated copy. Failures are logged, never fatal. A process-wide mutex serializes sync with the Settings toggle, so a sync that observed the entry enabled cannot recreate it after the user turns it off.
+
+### Settings control
+
+[[src/hooks/useAutostart.ts#useAutostart]] reads [[src-tauri/src/autostart.rs#get_autostart_enabled]] and toggles through [[src-tauri/src/autostart.rs#set_autostart_enabled]].
+
+The setter writes the marker before touching the entry: an explicit choice settles the default, and if the marker cannot be written the entry is left exactly as the toggle displays it. The hook reports `null`, hiding the row, whenever the status call fails: unmanaged builds, and the web UI, whose allowlist denies both commands. A failed toggle surfaces as a toast and leaves the displayed state unchanged.
+
 ## AppImage Desktop Integration
 
 On Linux the AppImage is the only build and has no desktop presence by default. On first launch Quill offers to add itself to the applications menu, with a Settings control to re-run it. Inert on non-AppImage builds.

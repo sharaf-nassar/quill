@@ -1,5 +1,6 @@
 mod appimage_integration;
 mod auth;
+mod autostart;
 mod brevity;
 mod claude_setup;
 mod config;
@@ -5998,6 +5999,11 @@ fn finish_setup(app: &tauri::AppHandle, storage: &'static Storage) -> tauri::Res
     {
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
+            // Before the prompt, so an accepted integration repoints the entry
+            // this just wrote instead of racing it.
+            if let Err(error) = tauri::async_runtime::spawn_blocking(autostart::sync).await {
+                log::error!("Start-on-boot sync task failed: {error}");
+            }
             maybe_prompt_appimage_integration(&app_handle).await;
         });
     }
@@ -6148,6 +6154,8 @@ pub fn run() {
             get_release_notes,
             appimage_integration::get_appimage_integration_status,
             appimage_integration::integrate_appimage,
+            autostart::get_autostart_enabled,
+            autostart::set_autostart_enabled,
         ])
         .run(context)
         .expect("error while running tauri application");

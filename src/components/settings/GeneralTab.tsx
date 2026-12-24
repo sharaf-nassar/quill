@@ -8,6 +8,7 @@ import {
 } from "../../hooks/useRuntimeSettings";
 import { useToast } from "../../hooks/useToast";
 import { useAppImageIntegration } from "../../hooks/useAppImageIntegration";
+import { useAutostart } from "../../hooks/useAutostart";
 import SettingRow from "./SettingRow";
 import Toggle from "./Toggle";
 
@@ -18,6 +19,7 @@ interface GeneralTabProps {
 function GeneralTab({ runtime }: GeneralTabProps) {
   const { toast } = useToast();
   const appImage = useAppImageIntegration();
+  const autostart = useAutostart();
   const [version, setVersion] = useState("");
 
   useEffect(() => {
@@ -89,6 +91,21 @@ function GeneralTab({ runtime }: GeneralTabProps) {
           />
         }
       />
+
+      {autostart.enabled !== null && (
+        <SettingRow
+          label="Start on boot"
+          description="Launch Quill automatically when you log in to this computer."
+          control={
+            <Toggle
+              tone={autostart.enabled ? "on" : "off"}
+              pressed={autostart.enabled}
+              disabled={autostart.saving}
+              onClick={() => void autostart.toggle()}
+            />
+          }
+        />
+      )}
 
       {appImage.isAppImage && (
         <SettingRow
