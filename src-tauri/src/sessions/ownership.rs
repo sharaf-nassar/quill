@@ -195,7 +195,11 @@ impl SessionIndex {
                 }
             }
         }
-        self.state.lock().unwrap().sources = sources;
+        let mut state = self.state.lock().unwrap();
+        if state.sources != sources {
+            state.sources = sources;
+            state.dirty = true;
+        }
         Ok(())
     }
 
@@ -216,6 +220,30 @@ impl SessionIndex {
 
     pub(super) fn delete_source_docs(&self, writer: &IndexWriter, key: &str) {
         writer.delete_term(Term::from_field_text(self.fields.source_key, key));
+    }
+
+    pub(super) fn delete_remote_messages(
+        &self,
+        writer: &IndexWriter,
+        key: &str,
+        messages: &[ExtractedMessage],
+    ) -> Result<(), String> {
+        // Both fields are exact. A retry must leave the rest of this session,
+        // retained copies and unattributed legacy documents alone.
+        let owner = TermQuery::new(
+            Term::from_field_text(self.fields.source_key, key),
+            IndexRecordOption::Basic,
+        );
+        let ids = tantivy::query::TermSetQuery::new(
+            messages
+                .iter()
+                .map(|msg| Term::from_field_text(self.fields.message_id, &msg.uuid)),
+        );
+        let query = BooleanQuery::intersection(vec![Box::new(owner), Box::new(ids)]);
+        writer
+            .delete_query(Box::new(query))
+            .map_err(|e| format!("Delete remote messages: {e}"))?;
+        Ok(())
     }
 
     pub(super) fn remote_source_key(

@@ -58,11 +58,11 @@ Each non-empty active-agent rail starts with exactly one decorative live indicat
 
 ## Agent Rail Tooltip Identity
 
-The chip has room for one label and spends it on the model family, so an agent's own name is named beside its model in the tooltip; an agent with no folded model is omitted entirely, with no role fallback or "?" placeholder.
+The chip shows the model family and available version. Its tooltip names the agent beside the raw model id. An agent with no folded model is omitted entirely, with no role fallback or "?" placeholder.
 
 ## Pi Agent Model Families
 
-A mixed Pi rail uses the same short Claude and Codex family labels as native sessions while accessible tooltip identity retains each raw model id.
+A mixed Pi rail uses the same Claude and Codex family and version labels as native sessions. Accessible tooltips retain each raw model id.
 
 ## Observed-Only Sessions Presentation
 
@@ -74,9 +74,9 @@ Session rows add one active root turn only from open-root evidence and apply the
 
 ## Session Row Column Layout
 
-Session identity keeps the full reduced-scale provider name directly after the session name and centered against the row height; stable columns prevent optional agent totals and variable-width values from shifting later fields.
+Session identity keeps the full reduced-scale provider name directly after the project name on the same line. Model and lineage markers may wrap, while the numeric columns keep their positions.
 
-A known model's short family label sits right after the provider name, carrying its raw id in the tooltip and accessible label the same way the agent rail does; an unknown model renders neither label nor placeholder.
+The model family and version follow the provider name in reading order. Tooltip and accessible label retain the raw id as on the agent rail. A missing model renders neither label nor placeholder.
 
 ## Shared Root Session Id
 
@@ -154,7 +154,7 @@ Codex root activity comes from substantive rollout content, so lifecycle, token 
 
 A rollout's first fold reads only a bounded tail, so activity older than that window falls back to the thread's own start rather than costing a read of the whole file, and later folds parse only appended bytes.
 
-A rewritten rollout is shorter than the offset already consumed, which clears the activity it had contributed before its replacement's tail is folded.
+A rollout that shrinks, changes file identity or changes its stamp at the same length loses its previous activity contribution before the replacement tail is folded.
 
 ## Live Tracker Codex Agent Model
 
@@ -168,9 +168,7 @@ Current Codex stopped writing `agent_role` after 2026-07-07 and names threads by
 
 ## Live Tracker Codex Model Retry
 
-A `turn_context` written after the head read is picked up by a later event rather than never, because a head with no model yet is left uncached the way a `.meta.json` that lost the same race is retried.
-
-The retry ends once the rollout outgrows the bounded scan window, since from there a re-read would only cover bytes the first scan already rejected.
+The tracker caches a subagent head without a model and retries on growth while the previous length was within the scan budget. This picks up a late `turn_context` without rereading an unchanged file.
 
 ## Live Tracker Codex Root Model
 
@@ -210,7 +208,7 @@ Structural Pi tree edges use the existing lineage resolver unchanged: 64 direct 
 
 A Pi fold parses only appended bytes and leaves a record still mid-write unconsumed, so neither its tokens nor its timestamp land in half.
 
-A rewritten file is shorter than the offset already consumed, which clears the activity and the cumulative usage it had contributed before the replacement is folded whole, rather than counting the same messages twice.
+Truncation, a new file identity or a changed stamp at the same length invalidates the old contribution. Quill rebuilds the session from its lifecycle baseline and surviving paths before folding the replacement from the beginning.
 
 ## Live Tracker Pi Session Activity
 

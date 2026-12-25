@@ -1,5 +1,9 @@
 pub(crate) mod cpa;
+mod model_prune;
 mod pi_forks;
+mod tokens;
+
+pub(crate) use model_prune::ARCHIVED_SOURCE;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 #[cfg(any(unix, windows))]
@@ -22,8 +26,8 @@ use std::sync::{
 
 use crate::integrations::IntegrationProvider;
 use crate::model_usage::{
-    CompletedModelSourceRoot, ModelUsageDiagnostic, NormalizedObservation, NormalizedSource,
-    ObservationKind, SourceProcessingStatus,
+    ModelUsageDiagnostic, NormalizedObservation, NormalizedSource, ObservationKind,
+    SourceProcessingStatus,
 };
 use crate::retention::{
     RETENTION_LAST_RUN_KEY, RETENTION_WATERMARK_KEY, RETENTION_WINDOW_DAYS_KEY,
@@ -106,7 +110,7 @@ use crate::models::{
 /// a newer build would silently skip every unknown migration, start clean, and
 /// then fail every analytics insert on a column it cannot satisfy. `init`
 /// refuses to open anything above this instead.
-pub(crate) const MAX_SUPPORTED_SCHEMA_VERSION: i32 = 54;
+pub(crate) const MAX_SUPPORTED_SCHEMA_VERSION: i32 = 55;
 
 #[derive(Clone, Debug)]
 pub(crate) struct StartupMigrationPlan {
@@ -4105,31 +4109,6 @@ fn fold_source_model_hourly(
     )
 }
 
-fn delete_model_rollups_for_sources_in_transaction(
-    tx: &rusqlite::Transaction<'_>,
-    sources: &[(String, String)],
-) -> Result<usize, String> {
-    let mut deleted = 0_usize;
-    let mut statement = tx
-        .prepare_cached(
-            "DELETE FROM model_usage_hourly
-             WHERE provider = ?1 AND source_key = ?2",
-        )
-        .map_err(|error| format!("Prepare model rollup source delete: {error}"))?;
-    for (provider, source_key) in sources {
-        deleted = deleted.saturating_add(
-            statement
-                .execute(params![provider, source_key])
-                .map_err(|error| format!("Delete model rollup source rows: {error}"))?,
-        );
-    }
-    drop(statement);
-    if deleted > 0 {
-        bump_rollup_generation_in_transaction(tx)?;
-    }
-    Ok(deleted)
-}
-
 fn delete_runtime_rollups_for_sources_in_transaction(
     tx: &rusqlite::Transaction<'_>,
     sources: &[(String, String)],
@@ -4153,56 +4132,6 @@ fn delete_runtime_rollups_for_sources_in_transaction(
         bump_rollup_generation_in_transaction(tx)?;
     }
     Ok(deleted)
-}
-
-fn delete_model_observation_sources_for_root_in_transaction(
-    tx: &rusqlite::Transaction<'_>,
-    provider: &str,
-    source_root_key: &str,
-    generation: i64,
-) -> Result<usize, String> {
-    let stale_sources = {
-        let mut statement = tx
-            .prepare(
-                "SELECT provider, source_key
-                 FROM model_observation_sources
-                 WHERE provider = ?1
-                   AND source_root_key = ?2
-                   AND seen_generation < ?3
-                 ORDER BY source_key",
-            )
-            .map_err(|error| format!("Prepare completed-root model source keys: {error}"))?;
-        let rows = statement
-            .query_map(params![provider, source_root_key, generation], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|error| format!("Query completed-root model source keys: {error}"))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("Read completed-root model source keys: {error}"))?
-    };
-    delete_model_rollups_for_sources_in_transaction(tx, &stale_sources)?;
-    tx.execute(
-        "DELETE FROM model_usage_observations
-         WHERE provider = ?1
-           AND source_key IN (
-               SELECT source_key
-               FROM model_observation_sources
-               WHERE provider = ?1
-                 AND source_root_key = ?2
-                 AND seen_generation < ?3
-           )",
-        params![provider, source_root_key, generation],
-    )
-    .map_err(|e| format!("Delete completed-root model observation children: {e}"))?;
-
-    tx.execute(
-        "DELETE FROM model_observation_sources
-         WHERE provider = ?1
-           AND source_root_key = ?2
-           AND seen_generation < ?3",
-        params![provider, source_root_key, generation],
-    )
-    .map_err(|e| format!("Delete completed-root model observation parents: {e}"))
 }
 
 const TRANSCRIPT_ANALYTICS_TABLES: [&str; 5] = [
@@ -5304,7 +5233,7 @@ impl Storage {
     ) -> Result<Vec<PiProtocolV2Outcome>, String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| format!("Begin Pi lifecycle disposition: {error}"))?;
         let accepted_at_ms = Utc::now().timestamp_millis();
         let mut outcomes = Vec::with_capacity(envelope.events.len());
@@ -5606,7 +5535,7 @@ impl Storage {
         let process_instance_id = Some(process_instance_id);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| format!("Begin Pi session-message disposition: {error}"))?;
         let current = tx
             .query_row(
@@ -5930,7 +5859,7 @@ impl Storage {
         let now = chrono::Utc::now().timestamp_millis();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| format!("Begin unchanged transcript refresh: {error}"))?;
         let mut stale = Vec::new();
         {
@@ -6070,7 +5999,7 @@ impl Storage {
         let key = transcript_analytics_generation_key(provider, root);
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| format!("Begin transcript generation: {error}"))?;
         let stored = tx
             .query_row(
@@ -6117,7 +6046,7 @@ impl Storage {
     ) -> Result<usize, String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("Begin transcript prune: {e}"))?;
         let generation_key =
             transcript_analytics_generation_key(proof.provider, &proof.source_root_key);
@@ -10490,6 +10419,10 @@ impl Storage {
                 .map_err(|error| format!("Migration 54 commit: {error}"))?;
         }
 
+        if current_version < 55 {
+            tokens::migrate(&mut conn).map_err(|error| format!("Migration 55: {error}"))?;
+        }
+
         report_migration_progress(
             progress,
             "finalizing",
@@ -14117,6 +14050,10 @@ impl Storage {
         } else {
             None
         };
+        if source.provider == IntegrationProvider::Codex {
+            tokens::record_codex_replay(&tx, source)
+                .map_err(|error| format!("Record Codex fork ownership: {error}"))?;
+        }
         let deleted_model_rollup_rows = if fold_model_rollup {
             tx.execute(
                 "DELETE FROM model_usage_hourly
@@ -14283,6 +14220,8 @@ impl Storage {
             ],
         )
         .map_err(|error| format!("Upsert replaced model source metadata: {error}"))?;
+        tokens::replace_source(&tx, source, retention_watermark_ms)
+            .map_err(|error| format!("Project retained tokens: {error}"))?;
         bump_model_data_revision(&tx)?;
         tx.commit()
             .map_err(|error| format!("Commit model source replacement: {error}"))?;
@@ -14414,34 +14353,6 @@ impl Storage {
         )
         .map_err(|error| format!("Mark enumerated model source seen: {error}"))?;
         Ok(())
-    }
-
-    /// Prune sources absent from one explicitly completed provider/root scan.
-    /// Suppressed rows are eligible because completion proves physical absence.
-    pub(crate) fn prune_model_sources_for_completed_root(
-        &self,
-        completed_root: &CompletedModelSourceRoot,
-    ) -> Result<ModelSourcePruneResult, String> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn
-            .transaction()
-            .map_err(|error| format!("Begin completed model source root prune: {error}"))?;
-        let sources_pruned = delete_model_observation_sources_for_root_in_transaction(
-            &tx,
-            completed_root.provider().as_str(),
-            completed_root.source_root_key(),
-            completed_root.generation(),
-        )?;
-        if sources_pruned != 0 {
-            bump_model_data_revision(&tx)?;
-        }
-        tx.commit()
-            .map_err(|error| format!("Commit completed model source root prune: {error}"))?;
-
-        Ok(ModelSourcePruneResult {
-            data_changed: sources_pruned != 0,
-            sources_pruned,
-        })
     }
 
     pub fn store_snapshot(&self, buckets: &[UsageBucket]) -> Result<(), String> {
@@ -14805,12 +14716,40 @@ impl Storage {
     }
 
     pub fn store_token_snapshot(&self, payload: &TokenReportPayload) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
-        let now = Utc::now().to_rfc3339();
-
-        conn.execute(
-            "INSERT INTO token_snapshots (provider, session_id, hostname, timestamp, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, cwd, is_sidechain, agent_id, parent_uuid)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        let mut conn = self.conn.lock().unwrap();
+        let now = payload.observed_at.unwrap_or_else(Utc::now).to_rfc3339();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| format!("Begin token report: {error}"))?;
+        let owner = if let Some(id) = &payload.event_id {
+            let Some(key) = tokens::claim_report(
+                &tx,
+                payload.provider.as_str(),
+                &payload.hostname,
+                &payload.session_id,
+                id,
+            )
+            .map_err(|error| format!("Record token receipt: {error}"))?
+            else {
+                return Ok(());
+            };
+            key
+        } else if matches!(
+            payload.provider,
+            IntegrationProvider::Claude | IntegrationProvider::Codex
+        ) {
+            if tokens::legacy_report_covered(&tx, payload, &now)
+                .map_err(|error| format!("Check legacy token coverage: {error}"))?
+            {
+                return Ok(());
+            }
+            "report".to_owned()
+        } else {
+            String::new()
+        };
+        tx.execute(
+            "INSERT INTO token_snapshots (provider, session_id, hostname, timestamp, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, cwd, is_sidechain, agent_id, parent_uuid, source_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 payload.provider.as_str(),
                 payload.session_id,
@@ -14824,10 +14763,14 @@ impl Storage {
                 payload.is_sidechain as i32,
                 payload.agent_id,
                 payload.parent_uuid,
+                owner,
             ],
         )
         .map_err(|e| format!("Insert token snapshot error: {e}"))?;
-
+        tx.commit()
+            .map_err(|error| format!("Commit token report: {error}"))?;
+        // Explore anchors token history to the overview's cached end time.
+        self.model_usage_overview_cache.lock().unwrap().clear();
         Ok(())
     }
 
@@ -14838,21 +14781,23 @@ impl Storage {
         hostname: Option<&str>,
         session_id: Option<&str>,
         cwd: Option<&str>,
+        grid_end: Option<DateTime<Utc>>,
     ) -> Result<Vec<TokenDataPoint>, String> {
         let mut conn = self.open_view_reader()?;
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
             .map_err(|error| format!("Begin token history read snapshot: {error}"))?;
-        let now = query_now();
+        let now = grid_end.unwrap_or_else(query_now);
 
         // Skip hourly aggregates when filtering by session_id or cwd since
         // token_hourly doesn't store those fields
         let needs_granular = session_id.is_some() || cwd.is_some();
         let (from, use_hourly) = if range == "all" {
-            (now - TimeDelta::days(365), !needs_granular)
+            (DateTime::UNIX_EPOCH, !needs_granular)
         } else {
             (
-                now - range_to_duration(range),
+                now.checked_sub_signed(range_to_duration(range))
+                    .ok_or("Invalid token window")?,
                 matches!(range, "30d" | "90d") && !needs_granular,
             )
         };
@@ -14861,7 +14806,7 @@ impl Storage {
         let mut points = Vec::new();
 
         if use_hourly {
-            let from_hour = from.format("%Y-%m-%dT%H:00:00Z").to_string();
+            let from_hour = from.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
             let (hourly_sql, hourly_params): (String, Vec<Box<dyn rusqlite::types::ToSql>>) =
                 match (provider, hostname) {
@@ -15006,7 +14951,7 @@ impl Storage {
             _ => 1440,
         };
 
-        Ok(downsample_tokens(points, max_points))
+        downsample_tokens(points, from, now, max_points, grid_end.is_some())
     }
 
     pub fn get_token_stats(
@@ -15050,6 +14995,23 @@ impl Storage {
             params_vec.push(Box::new(host.to_string()));
         }
 
+        if session_id.is_none() && cwd.is_none() && matches!(range, "30d" | "90d" | "all") {
+            let mut hourly = String::from(
+                "SELECT SUM(total_input), SUM(total_output),
+                SUM(total_cache_creation), SUM(total_cache_read), SUM(turn_count)
+                FROM token_hourly WHERE hour >= ?1",
+            );
+            if provider.is_some() {
+                hourly.push_str(" AND provider = ?2");
+            }
+            if hostname.is_some() {
+                hourly.push_str(&format!(" AND hostname = ?{next_param}"));
+            }
+            sql = format!(
+                "WITH counts(i,o,c,r,n) AS ({sql} UNION ALL {hourly})
+                           SELECT SUM(i), SUM(o), SUM(c), SUM(r), SUM(n) FROM counts"
+            );
+        }
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| format!("Prepare error: {e}"))?;
@@ -17654,45 +17616,10 @@ impl Storage {
 
     pub fn aggregate_and_cleanup_tokens(&self) -> Result<(), String> {
         let mut conn = self.conn.lock().unwrap();
-        let cutoff = Utc::now() - TimeDelta::days(30);
-        // Pi source replacement can refold closed hours, but a partial bucket
-        // would otherwise overlap its surviving granular snapshots.
-        let pi_cutoff = cutoff.format("%Y-%m-%dT%H:00:00.000Z").to_string();
-        let cutoff = cutoff.to_rfc3339();
-
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("Transaction error: {e}"))?;
-
-        tx.execute(
-            "INSERT INTO token_hourly (hour, provider, hostname, total_input, total_output, total_cache_creation, total_cache_read, turn_count)
-             SELECT
-                 strftime('%Y-%m-%dT%H:00:00Z', timestamp) as hour,
-                 provider,
-                 hostname,
-                 SUM(input_tokens),
-                 SUM(output_tokens),
-                 SUM(cache_creation_input_tokens),
-                 SUM(cache_read_input_tokens),
-                 COUNT(CASE WHEN observation_kind = 'turn' THEN 1 END)
-             FROM token_snapshots
-             WHERE timestamp < ?1 AND (provider != 'pi' OR timestamp < ?2)
-             GROUP BY hour, provider, hostname
-             ON CONFLICT(hour, hostname, provider) DO UPDATE SET
-                 total_input = token_hourly.total_input + excluded.total_input,
-                 total_output = token_hourly.total_output + excluded.total_output,
-                 total_cache_creation = token_hourly.total_cache_creation + excluded.total_cache_creation,
-                 total_cache_read = token_hourly.total_cache_read + excluded.total_cache_read,
-                 turn_count = token_hourly.turn_count + excluded.turn_count",
-            params![cutoff, pi_cutoff],
-        )
-        .map_err(|e| format!("Token aggregation insert error: {e}"))?;
-
-        tx.execute(
-            "DELETE FROM token_snapshots WHERE timestamp < ?1 AND (provider != 'pi' OR timestamp < ?2)",
-            params![cutoff, pi_cutoff],
-        )
-        .map_err(|e| format!("Token aggregation delete error: {e}"))?;
+        tokens::compact(&tx, None).map_err(|e| format!("Token aggregation error: {e}"))?;
 
         tx.commit().map_err(|e| format!("Commit error: {e}"))?;
 
@@ -17875,7 +17802,7 @@ impl Storage {
 
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| format!("Begin live analytics transaction: {e}"))?;
         let origin_project = origin.project.map(str::to_string);
         let origin_cwd = origin.cwd.map(|cwd| cwd.to_string_lossy().to_string());
@@ -19225,29 +19152,46 @@ fn merge_project_subdirs(mut rows: Vec<ProjectBreakdown>) -> Vec<ProjectBreakdow
     results
 }
 
-fn downsample_tokens(points: Vec<TokenDataPoint>, max: usize) -> Vec<TokenDataPoint> {
-    if points.len() <= max {
-        return points;
+fn downsample_tokens(
+    mut points: Vec<TokenDataPoint>,
+    from: DateTime<Utc>,
+    end: DateTime<Utc>,
+    max: usize,
+    daily: bool,
+) -> Result<Vec<TokenDataPoint>, String> {
+    if !daily && points.len() <= max {
+        points.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+        return Ok(points);
     }
-
-    let chunk_size = points.len().div_ceil(max);
-    points
-        .chunks(chunk_size)
-        .map(|chunk| {
-            let inp: i64 = chunk.iter().map(|p| p.input_tokens).sum();
-            let out: i64 = chunk.iter().map(|p| p.output_tokens).sum();
-            let cc: i64 = chunk.iter().map(|p| p.cache_creation_input_tokens).sum();
-            let cr: i64 = chunk.iter().map(|p| p.cache_read_input_tokens).sum();
-            TokenDataPoint {
-                timestamp: chunk[chunk.len() / 2].timestamp.clone(),
-                input_tokens: inp,
-                output_tokens: out,
-                cache_creation_input_tokens: cc,
-                cache_read_input_tokens: cr,
-                total_tokens: inp + out + cc + cr,
-            }
-        })
-        .collect()
+    let start = from.timestamp_millis();
+    let stop = end.timestamp_millis();
+    let width = if daily {
+        86_400_000
+    } else {
+        ((stop - start + max as i64 - 1) / max as i64).max(1)
+    };
+    let mut buckets = BTreeMap::<i64, TokenDataPoint>::new();
+    for mut point in points {
+        let at = DateTime::parse_from_rfc3339(&point.timestamp)
+            .map_err(|error| format!("Invalid token timestamp: {error}"))?
+            .timestamp_millis();
+        if at < start || (daily && at >= stop) {
+            continue;
+        }
+        let bucket = (at - start) / width;
+        if let Some(total) = buckets.get_mut(&bucket) {
+            total.input_tokens += point.input_tokens;
+            total.output_tokens += point.output_tokens;
+            total.cache_creation_input_tokens += point.cache_creation_input_tokens;
+            total.cache_read_input_tokens += point.cache_read_input_tokens;
+            total.total_tokens += point.total_tokens;
+        } else {
+            point.timestamp =
+                model_observation_millis_to_rfc3339(start + bucket * width, "token bucket")?;
+            buckets.insert(bucket, point);
+        }
+    }
+    Ok(buckets.into_values().collect())
 }
 
 fn downsample(points: Vec<DataPoint>, max: usize) -> Vec<DataPoint> {
@@ -20820,6 +20764,8 @@ mod tests {
         TokenReportPayload {
             provider: IntegrationProvider::Claude,
             session_id: format!("contention-session-{sequence}"),
+            event_id: None,
+            observed_at: None,
             hostname: "contention-host".to_string(),
             input_tokens: 10,
             output_tokens: 5,
@@ -22625,6 +22571,8 @@ mod tests {
 
         let now_ms = Utc::now().timestamp_millis();
         let source = NormalizedSource {
+            report_ids: Vec::new(),
+            codex_replay: Default::default(),
             provider: IntegrationProvider::Claude,
             source_root_key: "root-a".to_string(),
             source_key: source_key.to_string(),
@@ -22703,6 +22651,8 @@ mod tests {
 
         let now_ms = Utc::now().timestamp_millis();
         let source = NormalizedSource {
+            report_ids: Vec::new(),
+            codex_replay: Default::default(),
             provider: IntegrationProvider::Codex,
             source_root_key: "root-codex".to_string(),
             source_key: source_key.to_string(),
@@ -23019,6 +22969,8 @@ mod tests {
         let fingerprint = ModelSourceFingerprint::from_content(fast, b"");
         let now_ms = Utc::now().timestamp_millis();
         let mut source = NormalizedSource {
+            report_ids: Vec::new(),
+            codex_replay: Default::default(),
             provider: IntegrationProvider::Codex,
             source_root_key: "root-codex".to_owned(),
             source_key: "source-codex".to_owned(),
@@ -28093,6 +28045,8 @@ mod tests {
             let fingerprint = ModelSourceFingerprint::from_content(fast, contents.as_bytes());
             let attempted_at_ms = Utc::now().timestamp_millis();
             let source = NormalizedSource {
+                report_ids: Vec::new(),
+                codex_replay: Default::default(),
                 provider: IntegrationProvider::Codex,
                 source_root_key: "codex-root".to_string(),
                 source_key: "codex-source".to_string(),
@@ -28107,8 +28061,8 @@ mod tests {
                 agent_nickname: native.agent_nickname.clone(),
                 cwd: native.cwd.clone(),
                 hostname: native.hostname.clone(),
-                first_activity_at_ms: Some(native.first_activity_at_ms),
-                last_activity_at_ms: Some(native.last_activity_at_ms),
+                first_activity_at_ms: native.first_activity_at_ms,
+                last_activity_at_ms: native.last_activity_at_ms,
                 mtime_ns: None,
                 size_bytes: None,
                 content_sha256: None,

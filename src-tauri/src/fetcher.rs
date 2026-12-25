@@ -6,7 +6,8 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
 
@@ -838,11 +839,17 @@ struct CodexRateLimitsResponse {
     rate_limit_reset_credits: Option<serde_json::Value>,
 }
 
-pub struct CodexUsage {
-    pub buckets: Vec<UsageBucket>,
-    pub credits: Option<ProviderCredits>,
-    /// `None` when the serving source cannot see reset credits.
-    pub resets: Option<Vec<LimitReset>>,
+pub enum CodexUsage {
+    Live {
+        buckets: Vec<UsageBucket>,
+        credits: Option<ProviderCredits>,
+        /// Pi OAuth cannot see reset credits.
+        resets: Option<Vec<LimitReset>>,
+    },
+    Transcript {
+        measured_at: DateTime<Utc>,
+        buckets: Vec<UsageBucket>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -1037,40 +1044,56 @@ fn parse_codex_rate_limits(rate_limits: &serde_json::Value) -> Vec<UsageBucket> 
     buckets
 }
 
-fn latest_codex_usage_in_file(path: &Path) -> Option<(DateTime<Utc>, Vec<UsageBucket>)> {
-    let contents = fs::read_to_string(path).ok()?;
-
-    for line in contents.lines().rev() {
-        let parsed = match serde_json::from_str::<serde_json::Value>(line) {
-            Ok(parsed) => parsed,
-            Err(_) => continue,
-        };
-        if parsed.get("type").and_then(|value| value.as_str()) != Some("event_msg") {
-            continue;
-        }
-
-        let payload = parsed.get("payload")?;
-        if payload.get("type").and_then(|value| value.as_str()) != Some("token_count") {
-            continue;
-        }
-
-        let timestamp = parsed
-            .get("timestamp")
-            .and_then(|value| value.as_str())
-            .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-            .map(|value| value.with_timezone(&Utc))?;
-
-        let rate_limits = payload
-            .get("info")
-            .and_then(|value| value.get("rate_limits"))
-            .or_else(|| payload.get("rate_limits"))?;
-
-        let buckets = parse_codex_rate_limits(rate_limits);
-        if !buckets.is_empty() {
-            return Some((timestamp, buckets));
-        }
+fn codex_transcript_usage(line: &[u8]) -> Option<(DateTime<Utc>, Vec<UsageBucket>)> {
+    let parsed: serde_json::Value = serde_json::from_slice(line).ok()?;
+    let payload = parsed.get("payload")?;
+    if parsed.get("type")?.as_str()? != "event_msg"
+        || payload.get("type")?.as_str()? != "token_count"
+    {
+        return None;
     }
+    let measured_at = DateTime::parse_from_rfc3339(parsed.get("timestamp")?.as_str()?)
+        .ok()?
+        .with_timezone(&Utc);
+    if measured_at.timestamp() < 0 || measured_at > Utc::now() {
+        return None;
+    }
+    let rate_limits = payload
+        .pointer("/info/rate_limits")
+        .filter(|value| value.is_object())
+        .or_else(|| payload.get("rate_limits"))?;
+    let buckets = parse_codex_rate_limits(rate_limits);
+    (!buckets.is_empty()).then_some((measured_at, buckets))
+}
 
+fn latest_codex_usage_in_file(path: &Path) -> Option<(DateTime<Utc>, Vec<UsageBucket>)> {
+    const TAIL_LIMIT: u64 = 256 * 1024;
+    const BLOCK_SIZE: usize = 16 * 1024;
+
+    let mut file = File::open(path).ok()?;
+    let end = file.seek(SeekFrom::End(0)).ok()?;
+    let start = end.saturating_sub(TAIL_LIMIT);
+    let mut tail = vec![0; (end - start) as usize];
+    let mut unread = tail.len();
+    let mut line_end = unread;
+    while unread > 0 {
+        let offset = unread.saturating_sub(BLOCK_SIZE);
+        file.seek(SeekFrom::Start(start + offset as u64)).ok()?;
+        file.read_exact(&mut tail[offset..unread]).ok()?;
+        for i in (offset..unread).rev() {
+            if tail[i] == b'\n' {
+                if let Some(usage) = codex_transcript_usage(&tail[i + 1..line_end]) {
+                    return Some(usage);
+                }
+                line_end = i;
+            }
+        }
+        unread = offset;
+    }
+    // Only the start of the file guarantees a complete first line without a delimiter.
+    if start == 0 {
+        return codex_transcript_usage(&tail[..line_end]);
+    }
     None
 }
 
@@ -1096,7 +1119,7 @@ fn fetch_codex_usage_direct() -> Result<CodexUsage, String> {
     if buckets.is_empty() {
         Err("Codex app-server returned no usage buckets.".to_string())
     } else {
-        Ok(CodexUsage {
+        Ok(CodexUsage::Live {
             buckets,
             credits,
             resets: Some(resets),
@@ -1104,7 +1127,7 @@ fn fetch_codex_usage_direct() -> Result<CodexUsage, String> {
     }
 }
 
-fn fetch_codex_usage_from_sessions() -> Result<Vec<UsageBucket>, String> {
+fn fetch_codex_usage_from_sessions() -> Result<CodexUsage, String> {
     let sessions_dir = crate::data_paths::resolve_codex_sessions_dir();
     if !sessions_dir.exists() {
         return Err("Codex session history not found. Start a Codex session first.".to_string());
@@ -1138,8 +1161,10 @@ fn fetch_codex_usage_from_sessions() -> Result<Vec<UsageBucket>, String> {
     }
 
     latest
-        .map(|(_, buckets)| buckets)
-        .filter(|buckets| !buckets.is_empty())
+        .map(|(measured_at, buckets)| CodexUsage::Transcript {
+            measured_at,
+            buckets,
+        })
         .ok_or_else(|| {
             "No Codex live usage data yet. Start a Codex session to populate local metrics."
                 .to_string()
@@ -1355,7 +1380,7 @@ pub async fn fetch_codex_usage(pi_oauth_fallback: bool) -> Result<CodexUsage, St
         match fetch_codex_usage_from_pi_oauth().await {
             Ok((buckets, credits)) => {
                 log::info!("Codex usage served by Pi OAuth fallback");
-                return Ok(CodexUsage {
+                return Ok(CodexUsage::Live {
                     buckets,
                     credits,
                     resets: None,
@@ -1370,15 +1395,9 @@ pub async fn fetch_codex_usage(pi_oauth_fallback: bool) -> Result<CodexUsage, St
         None
     };
 
-    let transcript_result = tokio::task::spawn_blocking(fetch_codex_usage_from_sessions)
+    tokio::task::spawn_blocking(fetch_codex_usage_from_sessions)
         .await
-        .map_err(|error| format!("Codex transcript fallback task failed: {error}"))?;
-    transcript_result
-        .map(|buckets| CodexUsage {
-            buckets,
-            credits: None,
-            resets: None,
-        })
+        .map_err(|error| format!("Codex transcript fallback task failed: {error}"))?
         .map_err(|fallback_error| match pi_error {
             Some(pi_error) => format!(
                 "Codex usage fetch failed via app-server ({direct_error}), Pi OAuth ({pi_error}), and transcript fallback ({fallback_error})."

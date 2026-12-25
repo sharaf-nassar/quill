@@ -98,6 +98,7 @@ export interface CpaPoolAggregate {
 }
 
 export interface UsageData {
+  codex_transcript_measured_at?: string;
   buckets: UsageBucket[];
   provider_errors: UsageProviderError[];
   provider_credits: ProviderCredits[];

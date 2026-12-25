@@ -29,7 +29,6 @@ import {
 import { formatDurationSecs, formatNumber, formatSessionModel } from "../utils/format";
 import { providerTag } from "../utils/providers";
 import { formatTokenCount } from "../utils/tokens";
-import type { IntegrationProvider } from "../types";
 import "../styles/explore.css";
 
 // Literal hex twins of the identity tokens in index.css — SVG gradient stops
@@ -226,7 +225,7 @@ function ExploreWindowView() {
       id: `tok:${entry.id}`,
       label:
         dimension === "models"
-          ? formatSessionModel(entry.provider as IntegrationProvider, entry.label)
+          ? formatSessionModel(entry.label)
           : entry.label,
       color: entry.color,
       values: entry.values,

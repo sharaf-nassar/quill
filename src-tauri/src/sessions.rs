@@ -1132,6 +1132,8 @@ pub(crate) struct SearchSourceRejection {
 /// rejection checks and is retained for compatibility.
 #[derive(Serialize, Deserialize, Default)]
 pub struct IndexState {
+    #[serde(skip)]
+    dirty: bool,
     #[serde(default)]
     pub(crate) sources: HashMap<String, IndexedSource>,
     #[serde(default)]
@@ -1300,14 +1302,13 @@ impl SessionIndex {
     /// Load persisted index state from disk (file mtimes tracking).
     fn load_state(index_dir: &Path) -> IndexState {
         let state_path = index_dir.join("index_state.json");
-        if state_path.exists() {
-            match std::fs::read_to_string(&state_path) {
-                Ok(contents) => serde_json::from_str(&contents).unwrap_or_default(),
-                Err(_) => IndexState::default(),
-            }
-        } else {
-            IndexState::default()
-        }
+        std::fs::read(state_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(|| IndexState {
+                dirty: true,
+                ..IndexState::default()
+            })
     }
 
     /// Persist committed checkpoints once at the owning batch boundary.
@@ -1316,8 +1317,11 @@ impl SessionIndex {
     pub fn save_state(&self) -> Result<(), String> {
         use std::io::Write;
 
+        let mut state = self.state.lock().unwrap();
+        if !state.dirty {
+            return Ok(());
+        }
         let state_path = self.index_dir.join("index_state.json");
-        let state = self.state.lock().unwrap();
         let mut file = tempfile::NamedTempFile::new_in(&self.index_dir)
             .map_err(|e| format!("Stage index state: {e}"))?;
         {
@@ -1331,6 +1335,7 @@ impl SessionIndex {
             .map_err(|e| format!("Flush state: {e}"))?;
         file.persist(state_path)
             .map_err(|e| format!("Replace state: {e}"))?;
+        state.dirty = false;
         Ok(())
     }
 
@@ -1484,22 +1489,22 @@ impl SessionIndex {
         doc
     }
 
-    fn add_message_to_writer(
+    fn commit_batch(
         &self,
-        writer: &IndexWriter,
-        provider: IntegrationProvider,
-        msg: &ExtractedMessage,
-        project_facet: &str,
-        host_facet: &str,
+        update: impl FnOnce(&IndexWriter) -> Result<(), String>,
     ) -> Result<(), String> {
-        let mut doc = self.build_index_document(provider, msg, project_facet, host_facet);
-        doc.add_text(
-            self.fields.source_key,
-            Self::remote_source_key(provider, host_facet, &msg.session_id),
-        );
-        writer
-            .add_document(doc)
-            .map_err(|e| format!("Add document: {e}"))?;
+        let mut writer = self.writer.lock().unwrap();
+        let result = update(&writer).and_then(|()| {
+            writer
+                .commit()
+                .map_err(|error| format!("Commit index: {error}"))
+        });
+        if let Err(error) = result {
+            writer
+                .rollback()
+                .map_err(|rollback| format!("{error}; rollback: {rollback}"))?;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -1511,16 +1516,13 @@ impl SessionIndex {
         host_facet: &str,
         messages: &[ExtractedMessage],
     ) -> Result<usize, String> {
-        let mut writer = self.writer.lock().unwrap();
-        self.delete_source_docs(
-            &writer,
-            &Self::remote_source_key(provider, host_facet, session_id),
-        );
-        for msg in messages {
-            self.add_message_to_writer(&writer, provider, msg, project_facet, host_facet)?;
-        }
-        writer.commit().map_err(|e| format!("Commit index: {e}"))?;
-        Ok(messages.len())
+        self.write_remote_batch(
+            provider,
+            project_facet,
+            host_facet,
+            messages,
+            Some(session_id),
+        )
     }
 
     pub(crate) fn append_messages_batch(
@@ -1530,11 +1532,40 @@ impl SessionIndex {
         host_facet: &str,
         messages: &[ExtractedMessage],
     ) -> Result<usize, String> {
-        let mut writer = self.writer.lock().unwrap();
-        for msg in messages {
-            self.add_message_to_writer(&writer, provider, msg, project_facet, host_facet)?;
-        }
-        writer.commit().map_err(|e| format!("Commit index: {e}"))?;
+        self.write_remote_batch(provider, project_facet, host_facet, messages, None)
+    }
+
+    fn write_remote_batch(
+        &self,
+        provider: IntegrationProvider,
+        project_facet: &str,
+        host_facet: &str,
+        messages: &[ExtractedMessage],
+        replace_session: Option<&str>,
+    ) -> Result<usize, String> {
+        self.commit_batch(|writer| {
+            if let Some(session) = replace_session {
+                self.delete_source_docs(
+                    writer,
+                    &Self::remote_source_key(provider, host_facet, session),
+                );
+            }
+            for batch in messages.chunk_by(|a, b| a.session_id == b.session_id) {
+                let key = Self::remote_source_key(provider, host_facet, &batch[0].session_id);
+                if replace_session.is_none() {
+                    self.delete_remote_messages(writer, &key, batch)?;
+                }
+                for msg in batch {
+                    let mut doc =
+                        self.build_index_document(provider, msg, project_facet, host_facet);
+                    doc.add_text(self.fields.source_key, &key);
+                    writer
+                        .add_document(doc)
+                        .map_err(|e| format!("Add document: {e}"))?;
+                }
+            }
+            Ok(())
+        })?;
         Ok(messages.len())
     }
 
@@ -1584,10 +1615,11 @@ impl SessionIndex {
     ) -> Result<usize, String> {
         use tauri::Emitter;
 
+        let hostname = Self::local_hostname();
         let (mut total_indexed, analytics_changed) = crate::get_storage()
-            .map(|storage| self.sync_retained_sources(storage, roots))
+            .map(|storage| self.sync_retained_sources(storage, roots, &hostname))
             .unwrap_or_default();
-        let search = self.sync_inner(roots);
+        let search = self.sync_search_sources(roots, &hostname);
         // Search or checkpoint failure must not hide an analytics commit.
         if analytics_changed {
             let _ = app_handle.emit(crate::TRANSCRIPT_ANALYTICS_UPDATED_EVENT, ());
@@ -1606,6 +1638,7 @@ impl SessionIndex {
         &self,
         storage: &crate::storage::Storage,
         roots: &[ProviderSourceRoot],
+        hostname: &str,
     ) -> (usize, bool) {
         let mut total_indexed = 0;
         let mut analytics_changed = false;
@@ -1625,7 +1658,7 @@ impl SessionIndex {
             let (analytics, search) = crate::transcript_analytics::reconcile_retained_source(
                 storage,
                 source,
-                &Self::local_hostname(),
+                hostname,
                 Some(self),
             );
             match analytics {
@@ -1649,24 +1682,37 @@ impl SessionIndex {
         self.sync_inner(&roots)
     }
 
-    /// One pass over the retained inventory: prune documents of sources that
-    /// vanished from a completely enumerated root, then re-extract every
-    /// source whose fingerprint or provider-specific index version changed.
-    ///
-    /// Derived analytics rows are owned by retained reconciliation; this
-    /// sweep never consults analytics re-ingest markers.
-    // @lat: [[data-flow#Session Indexing Pipeline]]
+    #[cfg(test)]
     fn sync_inner(&self, roots: &[ProviderSourceRoot]) -> Result<usize, String> {
+        self.sync_search_sources(roots, &Self::local_hostname())
+    }
+
+    /// Commit replacements before pruning so a changed local Pi hostname
+    /// cannot retire the last good copy when extraction or indexing fails.
+    // @lat: [[data-flow#Session Indexing Pipeline]]
+    fn sync_search_sources(
+        &self,
+        roots: &[ProviderSourceRoot],
+        hostname: &str,
+    ) -> Result<usize, String> {
+        let mut total_indexed = 0;
+        for source in roots.iter().flat_map(|root| &root.sources) {
+            match self.sync_source(source, hostname) {
+                Ok(count) => total_indexed += count,
+                Err(error) => log::warn!("Search source retained last-good documents: {error}"),
+            }
+        }
         // Pruning uses only a complete inventory, never a parse failure.
         {
             let mut state = self.state.lock().unwrap();
             let discovered = roots
                 .iter()
                 .flat_map(|root| &root.sources)
-                .map(|source| source.source_key.as_str())
-                .collect::<HashSet<_>>();
+                .map(|source| (source.source_key.as_str(), source))
+                .collect::<HashMap<_, _>>();
+            let rejection_count = state.rejections.len();
             state.rejections.retain(|key, checkpoint| {
-                discovered.contains(key.as_str())
+                discovered.contains_key(key.as_str())
                     || !roots.iter().any(|root| {
                         matches!(root.outcome, ProviderRootEnumerationOutcome::Complete)
                             && key
@@ -1677,57 +1723,59 @@ impl SessionIndex {
                             })
                     })
             });
+            if state.rejections.len() != rejection_count {
+                state.dirty = true;
+            }
             let vanished = state
                 .sources
                 .iter()
+                .filter(|(key, _)| !discovered.contains_key(String::as_str(key)))
                 .filter_map(|(key, indexed)| {
-                    roots
-                        .iter()
-                        .find(|root| {
-                            matches!(root.outcome, ProviderRootEnumerationOutcome::Complete)
-                                && key.split_once(':').is_some_and(|(provider, _)| provider == root.provider.as_str())
-                                && indexed.canonical_path.as_ref().is_some_and(|path| path.starts_with(root.canonical_root_path.as_ref().unwrap_or(&root.resolved_root_path)))
-                                && !discovered.contains(key.as_str())
-                                // A live commit may postdate this inventory. Only
-                                // proven absence can prune its new checkpoint.
-                                && !indexed.canonical_path.as_ref().is_some_and(|path| {
-                                    path.starts_with(root.canonical_root_path.as_ref().unwrap_or(&root.resolved_root_path))
-                                        && !matches!(path.try_exists(), Ok(false))
-                                        && (root.provider != IntegrationProvider::Pi
-                                            || crate::pi_session::read_pi_session_header(path)
-                                                .is_none_or(|header| header.id == indexed.session_id))
-                                })
-                        })
-                        .map(|root| (key.clone(), root.provider, indexed.session_id.clone()))
+                    let path = indexed.canonical_path.as_ref()?;
+                    let (provider, _) = key.split_once(':')?;
+                    let root = roots.iter().find(|root| {
+                        matches!(root.outcome, ProviderRootEnumerationOutcome::Complete)
+                            && provider == root.provider.as_str()
+                            && path.starts_with(
+                                root.canonical_root_path
+                                    .as_ref()
+                                    .unwrap_or(&root.resolved_root_path),
+                            )
+                    })?;
+                    // A live commit may postdate this inventory. Require proof
+                    // of absence, a new Pi header, or a committed local successor.
+                    if matches!(path.try_exists(), Ok(false)) {
+                        return Some(key.clone());
+                    }
+                    if root.provider != IntegrationProvider::Pi {
+                        return None;
+                    }
+                    let header = crate::pi_session::read_pi_session_header(path)?;
+                    if header.id != indexed.session_id {
+                        return Some(key.clone());
+                    }
+                    let current_key = crate::storage::pi_source_key(hostname, &header.id).ok()?;
+                    let source = discovered.get(current_key.as_str())?;
+                    let current = state.sources.get(&current_key)?;
+                    let fingerprint =
+                        model_source_fast_fingerprint(&std::fs::metadata(path).ok()?).ok()?;
+                    (&source.canonical_path == path
+                        && current.session_id == header.id
+                        && current.is_current(source, fingerprint))
+                    .then(|| key.clone())
                 })
                 .collect::<Vec<_>>();
             if !vanished.is_empty() {
-                let mut writer = self.writer.lock().unwrap();
-                let result = (|| {
-                    for (key, _, _) in &vanished {
-                        self.delete_source_docs(&writer, key);
+                self.commit_batch(|writer| {
+                    for key in &vanished {
+                        self.delete_source_docs(writer, key);
                     }
-                    writer
-                        .commit()
-                        .map_err(|error| format!("Commit index prune: {error}"))?;
-                    Ok::<_, String>(())
-                })();
-                if let Err(error) = result {
-                    writer
-                        .rollback()
-                        .map_err(|rollback| format!("{error}; rollback: {rollback}"))?;
-                    return Err(error);
-                }
-                for (key, _, _) in vanished {
+                    Ok(())
+                })?;
+                for key in vanished {
                     state.sources.remove(&key);
                 }
-            }
-        }
-        let mut total_indexed = 0;
-        for source in roots.iter().flat_map(|root| &root.sources) {
-            match self.sync_source(source, &Self::local_hostname()) {
-                Ok(count) => total_indexed += count,
-                Err(error) => log::warn!("Search source retained last-good documents: {error}"),
+                state.dirty = true;
             }
         }
         self.save_state()?;
@@ -1821,7 +1869,8 @@ impl SessionIndex {
                             "Search source rejected; retaining last-good documents: {}",
                             rejection.message
                         );
-                        self.state.lock().unwrap().rejections.insert(
+                        let mut state = self.state.lock().unwrap();
+                        state.rejections.insert(
                             source.source_key.clone(),
                             SearchSourceRejection {
                                 rejection,
@@ -1829,6 +1878,7 @@ impl SessionIndex {
                                     .then_some(PI_INDEX_VERSION),
                             },
                         );
+                        state.dirty = true;
                         Ok(0)
                     } else {
                         Err(error.message)
@@ -1917,9 +1967,8 @@ impl SessionIndex {
             .filter(|name| !name.is_empty())
             .unwrap_or("unknown");
         let checkpoint_doc = self.checkpoint_document(&source.source_key, &checkpoint)?;
-        let mut writer = self.writer.lock().unwrap();
-        let result = (|| {
-            self.delete_source_docs(&writer, &source.source_key);
+        self.commit_batch(|writer| {
+            self.delete_source_docs(writer, &source.source_key);
             for message in &extracted.messages {
                 let mut doc =
                     self.build_index_document(source.provider, message, project, hostname);
@@ -1931,19 +1980,11 @@ impl SessionIndex {
             writer
                 .add_document(checkpoint_doc)
                 .map_err(|e| format!("Add checkpoint: {e}"))?;
-            writer
-                .commit()
-                .map_err(|error| format!("Commit index: {error}"))?;
-            Ok::<_, String>(())
-        })();
-        if let Err(error) = result {
-            writer
-                .rollback()
-                .map_err(|rollback| format!("{error}; rollback: {rollback}"))?;
-            return Err(error);
-        }
+            Ok(())
+        })?;
         state.rejections.remove(&source.source_key);
         state.sources.insert(source.source_key.clone(), checkpoint);
+        state.dirty = true;
         Ok(extracted.messages.len())
     }
     // -------------------------------------------------------------------
@@ -6144,7 +6185,7 @@ mod tests {
         storage.set_setting(generation_key, "41").unwrap();
         index.sync_source(&source, "host").unwrap();
         assert_eq!(
-            index.sync_retained_sources(&storage, std::slice::from_ref(&root)),
+            index.sync_retained_sources(&storage, std::slice::from_ref(&root), "host"),
             (0, false)
         );
         assert_eq!(
@@ -6330,7 +6371,7 @@ mod tests {
                     let before = DECODE_COUNT.get();
                     match owner {
                         0 => { let (analytics, search) = transcript_analytics::reconcile_retained_source(&storage, &source, &hostname, Some(&index)); analytics.unwrap(); search.unwrap(); }
-                        1 => { index.sync_retained_sources(&storage, &roots); index.sync_inner(&roots).unwrap(); }
+                        1 => { index.sync_retained_sources(&storage, &roots, &hostname); index.sync_search_sources(&roots, &hostname).unwrap(); }
                         _ => { let summary = transcript_analytics::run_transcript_analytics_reconciliation_with_search(&storage, &hostname, &roots, Some(&index)).unwrap(); assert_eq!(summary.failed_sources, 0); }
                     }
                     let decodes = DECODE_COUNT.get() - before;

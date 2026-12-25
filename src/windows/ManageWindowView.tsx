@@ -11,6 +11,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { listen } from "@tauri-apps/api/event";
+import { useCachedInvokeEvents } from "../hooks/useCachedInvokeEvents";
 import { useIntegrations } from "../hooks/useIntegrations";
 import type { SettingsTabId } from "../components/settings/SettingsTabs";
 import { IS_MACOS } from "../lib/windowChrome";
@@ -170,6 +171,7 @@ function ManageNoProvider({
 }
 
 function ManageWindowView() {
+  useCachedInvokeEvents();
   const [active, setActive] = useState<ManageSection>(resolveInitialSection);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>(
     DEEP_LINK.tab ?? "general",

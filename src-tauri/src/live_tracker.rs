@@ -18,6 +18,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
@@ -63,6 +64,13 @@ impl PiOccurrence {
     }
 }
 
+#[derive(Debug)]
+struct PiLifecycleFloor {
+    origin: DateTime<Utc>,
+    activity: DateTime<Utc>,
+    cwd: Option<String>,
+}
+
 struct PiEnd {
     closed_at: DateTime<Utc>,
     occurrence: Option<PiOccurrence>,
@@ -91,6 +99,8 @@ struct LiveSession {
     recovering: bool,
     /// Most recent durable Pi lifecycle occurrence, absent for a disk-only fold.
     pi_occurrence: Option<PiOccurrence>,
+    /// Independent evidence to restore when a transcript stops naming this session.
+    pi_lifecycle_floor: Option<PiLifecycleFloor>,
     /// Validated launcher role/name carried onto the active-agent rail.
     agent_role: Option<String>,
     /// A direct Pi tree edge stated by the runtime-owned session layout.
@@ -102,11 +112,11 @@ struct LiveSession {
     /// separate from the reporter role so either source can corroborate it
     /// without overwriting the other.
     structural_agent_role: Option<String>,
-    /// Upstream provider from Pi's newest assistant message. Claude and
-    /// Codex have no separate upstream-provider dimension, so only Pi ever
-    /// sets this.
+    /// Pi sibling files can replay out of order, and model switches aren't activity.
+    pi_model_at: Option<DateTime<Utc>>,
+    /// Upstream provider from the same Pi entry as the model.
     model_provider: Option<String>,
-    /// The session's own current model: Pi's newest assistant message, a
+    /// The session's own current model: Pi's newest answer or switch, a
     /// Claude root's newest assistant record, or a Codex root's rollout head.
     model: Option<String>,
     /// Cumulative tokens reported by Pi's extension for the current session.
@@ -167,6 +177,20 @@ impl LiveAgent {
 }
 
 impl LiveSession {
+    fn record_pi_lifecycle_floor(
+        &mut self,
+        origin: DateTime<Utc>,
+        at: DateTime<Utc>,
+    ) -> &mut PiLifecycleFloor {
+        let floor = self.pi_lifecycle_floor.get_or_insert(PiLifecycleFloor {
+            origin,
+            activity: at,
+            cwd: None,
+        });
+        advance(&mut floor.activity, at);
+        floor
+    }
+
     /// The lineage the resolver follows. A nested runtime tree is primary over
     /// a reporter edge, while flat files retain their explicit proof or act as
     /// an implicit resolver root without manufacturing a visible proof.
@@ -348,6 +372,13 @@ fn row_key(row: &SessionBreakdown) -> Option<SessionKey> {
     })
 }
 
+enum FoldSkip {
+    /// A quiet file or a transient read failure does not invalidate prior evidence.
+    Keep,
+    /// The rollout's current identity no longer supports its old membership.
+    WithdrawCodex,
+}
+
 /// What a transcript file contributes to the fold of its session.
 enum FileRole {
     /// The session's own transcript: origin, project, and activity.
@@ -358,23 +389,76 @@ enum FileRole {
     Journal,
     /// A Codex rollout, folding into the root of its spawn chain. A spawned
     /// rollout is the sub-agent it names; a root one carries no agent.
-    Codex { agent_id: Option<String> },
+    Codex(CodexHead),
     /// A Pi session file: origin, project, activity, model, and cumulative
     /// usage, all stated by the file the running agent flushes as it goes.
     /// Nested children additionally carry their runtime-assigned run id so
     /// their own `session_info` can state a role without filename guessing.
-    Pi { run_id: Option<String> },
+    Pi {
+        run_id: Option<String>,
+        header: Option<crate::pi_session::PiSessionHeader>,
+    },
 }
 
 /// How far one transcript has been folded.
 struct FileTail {
-    /// Bytes already consumed. A file shorter than this was rewritten rather
-    /// than appended to, and [`read_appended`] restarts it from zero.
+    stamp: FileStamp,
+    /// True after inspecting the whole snapshot, including any incomplete final record.
+    inspected: bool,
+    /// Bytes through the last complete record.
     offset: u64,
     /// Session this file's records fold into.
     session: SessionKey,
+    /// The membership and substantive activity this rollout contributed to its root.
+    codex_agent_id: Option<String>,
+    codex_activity: DateTime<Utc>,
     /// Nested Pi run id captured with the structural path on the first fold.
     pi_run_id: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+    #[cfg(not(unix))]
+    identity: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn from_metadata(metadata: std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+            #[cfg(not(unix))]
+            identity: metadata.created().ok(),
+        }
+    }
+
+    fn at(path: &Path) -> Option<Self> {
+        std::fs::metadata(path).ok().map(Self::from_metadata)
+    }
+
+    // Growth on the same file is the append-only fast path; timestamp changes
+    // at the same length instead invalidate the fold (including in-place edits).
+    fn continues(self, previous: Self) -> bool {
+        self.identity == previous.identity && (self.len > previous.len || self == previous)
+    }
+
+    fn open(self, path: &Path) -> Option<File> {
+        let file = File::open(path).ok()?;
+        let opened = Self::from_metadata(file.metadata().ok()?);
+        opened.continues(self).then_some(file)
+    }
 }
 
 /// Live session and agent state, folded from transcripts as they are written.
@@ -400,10 +484,8 @@ struct TrackerState {
     /// live window — an ancestor named by a live spawn is often long quiet —
     /// so the startup sweep fills it and later events extend it.
     threads: HashMap<String, PathBuf>,
-    /// `session_meta` per Codex thread id. It is written once at thread
-    /// creation, so parsing it once per thread makes every later event on that
-    /// rollout a map lookup.
-    heads: HashMap<String, Option<CodexHead>>,
+    /// Rollout metadata and the file generation that supplied it, per thread id.
+    heads: HashMap<String, (FileStamp, Option<CodexHead>)>,
     activity_tracking_enabled: bool,
     disabled_providers: HashSet<String>,
 }
@@ -430,11 +512,16 @@ impl TrackerState {
     /// Fold every complete line appended to one transcript since the previous
     /// pass, and report whether it changed session state.
     ///
-    /// A file whose length already equals the consumed offset is skipped
-    /// without being opened, so a sweep over the whole corpus costs one `stat`
-    /// per quiet file. An agent's metadata is picked up before that check, so a
+    /// An unchanged, fully inspected file is skipped without being opened.
+    /// An agent's metadata is picked up before that check, so a
     /// `.meta.json` written after its transcript still lands.
-    fn fold_file(&mut self, path: &Path, key: SessionKey, role: &FileRole) -> bool {
+    fn fold_file(
+        &mut self,
+        path: &Path,
+        key: SessionKey,
+        role: &FileRole,
+        stamp: FileStamp,
+    ) -> bool {
         let mut changed = false;
         if let FileRole::Agent {
             agent_id, workflow, ..
@@ -442,44 +529,48 @@ impl TrackerState {
         {
             changed |= self.register_agent(&key, agent_id, *workflow, path);
         }
-        let previous = self.files.get(path);
-        let mut offset = previous.map_or(0, |tail| tail.offset);
-        let length = std::fs::metadata(path).ok().map(|metadata| metadata.len());
-        if length == Some(offset) {
+        let old = self.files.get(path);
+        let previous = old.filter(|tail| tail.session == key && stamp.continues(tail.stamp));
+        if previous.is_some_and(|tail| tail.inspected && tail.stamp == stamp) {
             return changed;
         }
-        // A rollout is parsed from scratch the first time it is seen and again
-        // after a rewrite; either way the parse starts from a bounded tail
-        // rather than from the head of a file that can reach hundreds of
-        // megabytes.
-        let cold = !self.files.contains_key(path) || length.is_some_and(|length| length < offset);
-        let sessions = &mut self.sessions;
-        match role {
+        let Some(mut file) = stamp.open(path) else {
+            return changed;
+        };
+        let mut offset = previous.map_or(0, |tail| tail.offset);
+        let replaced = old.is_some() && previous.is_none();
+        let mut codex_activity =
+            previous.map_or_else(DateTime::default, |tail| tail.codex_activity);
+        let mut codex_agent_id = None;
+        let inspected = match role {
             // A journal carries a `started` and a `result` record per agent it
             // drives, and only the `result` is closure evidence.
-            FileRole::Journal => read_appended(path, &mut offset, |line| {
+            FileRole::Journal => read_appended(file, stamp.len, &mut offset, |line| {
                 if let Some(agent_id) = journal_result_agent_id(line) {
-                    changed |= sessions
+                    changed |= self
+                        .sessions
                         .entry(key.clone())
                         .or_default()
                         .resolved
                         .insert(agent_id);
                 }
             }),
-            FileRole::Codex { agent_id } => {
-                let agent_id = agent_id.as_deref();
-                let session = sessions.entry(key.clone()).or_default();
-                if cold {
-                    // A rewritten rollout replaces its own history, so the
-                    // activity it had contributed goes with it and the
-                    // replacement's tail supplies the new answer.
-                    if agent_id.is_none() && offset > 0 {
-                        session.last_activity = session.started_at.unwrap_or(DateTime::UNIX_EPOCH);
-                        changed = true;
-                    }
-                    let Some((window, body_offset, truncated, _)) = read_codex_tail(path) else {
+            FileRole::Codex(head) => {
+                let window = if offset == 0 {
+                    let Some(window) = read_codex_tail(&mut file, stamp.len) else {
                         return changed;
                     };
+                    Some(window)
+                } else {
+                    None
+                };
+                if replaced {
+                    changed |= self.discard_codex_rollout(path);
+                }
+                let session = self.sessions.entry(key.clone()).or_default();
+                let agent_id = head.apply_to(session);
+                codex_agent_id = agent_id.map(str::to_owned);
+                if let Some((window, body_offset, truncated)) = window {
                     // A window this long holding no boundary is itself the
                     // answer: a rollout only accumulates records inside a turn,
                     // so a tail that reached back a mebibyte without finding one
@@ -492,37 +583,48 @@ impl TrackerState {
                         .iter()
                         .rposition(|byte| *byte == b'\n')
                         .map_or(0, |newline| newline + 1);
-                    for line in String::from_utf8_lossy(&window[..complete]).lines() {
-                        changed |= fold_codex_line(line, session, agent_id);
+                    for line in window[..complete]
+                        .split(|byte| *byte == b'\n')
+                        .filter_map(|bytes| std::str::from_utf8(bytes).ok())
+                    {
+                        changed |= fold_codex_line(line, session, agent_id, &mut codex_activity);
                     }
                     offset = body_offset + complete as u64;
+                    true
                 } else {
-                    read_appended(path, &mut offset, |line| {
-                        changed |= fold_codex_line(line, session, agent_id);
-                    });
+                    read_appended(file, stamp.len, &mut offset, |line| {
+                        changed |= fold_codex_line(line, session, agent_id, &mut codex_activity);
+                    })
                 }
             }
-            FileRole::Pi { run_id } => {
-                let session = sessions.entry(key.clone()).or_default();
-                // A rewritten session file replaces its own history, so the
-                // activity and the cumulative usage it had contributed go with
-                // it and the refold from zero in the same pass answers instead.
-                if cold && offset > 0 {
-                    session.last_activity = session.started_at.unwrap_or(DateTime::UNIX_EPOCH);
-                    session.folded_tokens = None;
-                    session.live_tokens = None;
-                    session.background_tasks.clear();
+            FileRole::Pi { run_id, header } => {
+                let session = self.sessions.entry(key.clone()).or_default();
+                if let Some(header) = header {
+                    let started_at = utc(&header.timestamp);
+                    session.started_at = session.started_at.or(started_at);
+                    if session.cwd.is_none() {
+                        session.cwd = observed_root_cwd(Some(&header.cwd));
+                    }
+                    if let Some(at) = started_at {
+                        advance(&mut session.last_activity, at);
+                    }
+                    if let Some(lineage) = pi_path_lineage(path) {
+                        session.structural_lineage = Some(lineage);
+                        session.structural_root = false;
+                    } else if session.structural_lineage.is_none() {
+                        session.structural_root = true;
+                    }
                     changed = true;
                 }
-                read_appended(path, &mut offset, |line| {
+                read_appended(file, stamp.len, &mut offset, |line| {
                     changed |= fold_pi_line(line, session, run_id.as_deref());
-                });
+                })
             }
-            _ => read_appended(path, &mut offset, |line| {
+            _ => read_appended(file, stamp.len, &mut offset, |line| {
                 let Ok(record) = serde_json::from_str::<ScanRecord>(line) else {
                     return;
                 };
-                let session = sessions.entry(key.clone()).or_default();
+                let session = self.sessions.entry(key.clone()).or_default();
                 let agent_id = match role {
                     FileRole::Agent { agent_id, .. } => Some(agent_id.as_str()),
                     _ => None,
@@ -569,14 +671,18 @@ impl TrackerState {
                     changed |= session.resolved.insert(tool_use_id.to_owned());
                 }
             }),
-        }
+        };
         self.files.insert(
             path.to_owned(),
             FileTail {
+                stamp,
+                inspected,
                 offset,
                 session: key,
+                codex_activity,
+                codex_agent_id,
                 pi_run_id: match role {
-                    FileRole::Pi { run_id } => run_id.clone(),
+                    FileRole::Pi { run_id, .. } => run_id.clone(),
                     _ => None,
                 },
             },
@@ -617,24 +723,24 @@ impl TrackerState {
         true
     }
 
-    /// The session a transcript's records belong to and what they contribute,
-    /// or `None` for a path whose layout names no session.
+    /// The session a transcript's records belong to and what they contribute.
     fn session_file(
         &mut self,
         path: &Path,
         provider: IntegrationProvider,
         host: &str,
         now: DateTime<Utc>,
-    ) -> Option<(SessionKey, FileRole)> {
+        stamp: FileStamp,
+    ) -> Result<(SessionKey, FileRole), FoldSkip> {
         // Claude states a file's role in its own tree layout; a Codex rollout
         // states it in its head record instead.
         let (session_id, role) = match provider {
-            IntegrationProvider::Claude => claude_session_file(path)?,
-            IntegrationProvider::Codex => return self.codex_file(path, host, now),
-            IntegrationProvider::Pi => return self.pi_file(path, host),
-            _ => return None,
+            IntegrationProvider::Claude => claude_session_file(path).ok_or(FoldSkip::Keep)?,
+            IntegrationProvider::Codex => return self.codex_file(path, host, now, stamp),
+            IntegrationProvider::Pi => return self.pi_file(path, host).ok_or(FoldSkip::Keep),
+            _ => return Err(FoldSkip::Keep),
         };
-        Some((
+        Ok((
             SessionKey {
                 provider: provider.as_str().to_owned(),
                 host: host.to_owned(),
@@ -648,70 +754,67 @@ impl TrackerState {
     ///
     /// Identity comes from the rollout's own head record, and the root of its
     /// spawn chain from walking the parent ids that head names against the
-    /// thread index. Both are parsed once per thread, so every later event on
-    /// the rollout costs map lookups.
+    /// thread index. Unchanged heads are reused across the chain.
     fn codex_file(
         &mut self,
         path: &Path,
         host: &str,
         now: DateTime<Utc>,
-    ) -> Option<(SessionKey, FileRole)> {
+        stamp: FileStamp,
+    ) -> Result<(SessionKey, FileRole), FoldSkip> {
         // The whole batch was indexed by `apply_paths_at` before any of it was
         // resolved, so this rollout is already in `threads`.
-        let thread_id = crate::sessions::codex_thread_id(path)?;
+        let thread_id = crate::sessions::codex_thread_id(path).ok_or(FoldSkip::Keep)?;
         // Locating an ancestor is why the index covers the whole corpus, but
         // only a rollout still being written can hold live state, so a quiet one
         // is indexed without being opened.
-        if !modified_within_idle_window(path, now) {
-            return None;
+        if !stamp.modified.is_some_and(|mtime| {
+            now.signed_duration_since(DateTime::<Utc>::from(mtime)) <= IDLE_AFTER
+        }) {
+            return Err(FoldSkip::Keep);
         }
-        let Self {
-            threads,
-            heads,
-            sessions,
-            ..
-        } = self;
-        let head = codex_head(&thread_id, threads, heads)?;
+        let head = codex_head(&thread_id, path, &mut self.heads, stamp)?;
+        let previous_root = self
+            .files
+            .get(path)
+            .filter(|tail| {
+                stamp.continues(tail.stamp)
+                    && tail.codex_agent_id.as_deref() == Some(head.session_id.as_str())
+            })
+            .map(|tail| tail.session.session_id.as_str());
         let key = SessionKey {
             provider: IntegrationProvider::Codex.as_str().to_owned(),
             host: host.to_owned(),
-            session_id: codex_root(&head, threads, heads)?,
+            session_id: codex_root(&head, &self.threads, &mut self.heads, previous_root)?,
         };
-        let session = sessions.entry(key.clone()).or_default();
-        if !head.subagent {
-            // The root rollout's head is the session's origin, and its start is
-            // the floor its activity falls back to.
-            if session.started_at.is_none() {
-                session.started_at = head.started_at;
-                session.cwd = observed_root_cwd(head.cwd.as_deref());
+        Ok((key, FileRole::Codex(head)))
+    }
+
+    fn discard_codex_rollout(&mut self, path: &Path) -> bool {
+        let Some(old) = self.files.remove(path) else {
+            return false;
+        };
+        let mut remaining = self
+            .files
+            .values()
+            .filter(|tail| tail.session == old.session);
+        let Some(activity) = remaining.clone().map(|tail| tail.codex_activity).max() else {
+            return self.sessions.remove(&old.session).is_some();
+        };
+        let Some(session) = self.sessions.get_mut(&old.session) else {
+            return false;
+        };
+        if !remaining.any(|tail| tail.codex_agent_id == old.codex_agent_id) {
+            if let Some(agent_id) = old.codex_agent_id {
+                session.agents.remove(&agent_id);
+            } else {
+                session.started_at = None;
+                session.cwd = None;
+                session.model = None;
             }
-            if let Some(started_at) = head.started_at {
-                advance(&mut session.last_activity, started_at);
-            }
-            // The head is memoised, so this never overwrites a known model
-            // with a later absent one; it only ever fills a still-unknown one.
-            if let Some(model) = &head.model {
-                session.model.get_or_insert_with(|| model.clone());
-            }
-            return Some((key, FileRole::Codex { agent_id: None }));
         }
-        // A spawned rollout is the sub-agent: its head names the role it plays
-        // and the first `turn_context` model its own file states.
-        let agent = session.agents.entry(head.session_id.clone()).or_default();
-        agent.agent_type = observed_agent_type(head.agent_label.as_deref());
-        agent.model = head.model;
-        // The thread's own start is the floor its abandonment clock falls back
-        // to: a rollout can spend a whole turn emitting records that carry no
-        // timestamp of their own.
-        if let Some(started_at) = head.started_at {
-            advance(&mut agent.last_activity, started_at);
-        }
-        Some((
-            key,
-            FileRole::Codex {
-                agent_id: Some(head.session_id),
-            },
-        ))
+        session.last_activity = activity.max(session.started_at.unwrap_or_default());
+        true
     }
 
     /// The session a Pi session file folds into.
@@ -721,7 +824,7 @@ impl TrackerState {
     /// runtime directory, so that direct agent edge joins the shared resolver
     /// without needing a reporter. Both answers are remembered on the file's
     /// tail entry, so a warm sweep re-reads neither headers nor path facts.
-    fn pi_file(&mut self, path: &Path, host: &str) -> Option<(SessionKey, FileRole)> {
+    fn pi_file(&self, path: &Path, host: &str) -> Option<(SessionKey, FileRole)> {
         if let Some(tail) = self.files.get(path) {
             // A reporter-announced end outranks the file's recency: the
             // session is over even though its transcript is still fresh.
@@ -732,6 +835,7 @@ impl TrackerState {
                 tail.session.clone(),
                 FileRole::Pi {
                     run_id: tail.pi_run_id.clone(),
+                    header: None,
                 },
             ));
         }
@@ -744,28 +848,60 @@ impl TrackerState {
         if self.ended.contains_key(&key) {
             return None;
         }
-        let started_at = utc(&header.timestamp);
-        let structural_lineage = pi_path_lineage(path);
-        let run_id = pi_path_run_id(path);
-        let session = self.sessions.entry(key.clone()).or_default();
-        // A pushed session already established both, and the push is the only
-        // producer that can carry a cwd the file does not state.
-        if session.started_at.is_none() {
-            session.started_at = started_at;
+        Some((
+            key,
+            FileRole::Pi {
+                run_id: pi_path_run_id(path),
+                header: Some(header),
+            },
+        ))
+    }
+
+    fn discard_replaced_pi_file(&mut self, path: &Path, stamp: FileStamp) -> bool {
+        let Some(tail) = self.files.get(path) else {
+            return false;
+        };
+        if stamp.continues(tail.stamp) {
+            return false;
         }
-        if session.cwd.is_none() {
-            session.cwd = observed_root_cwd(Some(&header.cwd));
+        let key = tail.session.clone();
+        // Withdraw the old aggregate, then replay only its other known paths.
+        let mut siblings = Vec::new();
+        self.files.retain(|other, tail| {
+            if tail.session == key && other != path {
+                siblings.push(other.clone());
+            }
+            tail.session != key
+        });
+        let Some(mut session) = self.sessions.remove(&key) else {
+            return false;
+        };
+        if let Some(floor) = session.pi_lifecycle_floor.take() {
+            self.sessions.insert(
+                key.clone(),
+                LiveSession {
+                    last_activity: floor.activity,
+                    started_at: Some(floor.origin),
+                    cwd: floor.cwd.clone(),
+                    pi_lifecycle_floor: Some(floor),
+                    pi_occurrence: session.pi_occurrence,
+                    recovering: session.recovering,
+                    ephemeral: session.ephemeral,
+                    lineage: session.lineage,
+                    agent_role: session.agent_role,
+                    ..LiveSession::default()
+                },
+            );
         }
-        if let Some(started_at) = started_at {
-            advance(&mut session.last_activity, started_at);
+        siblings.sort_unstable();
+        for sibling in siblings {
+            if let Some(stamp) = FileStamp::at(&sibling)
+                && let Some((owner, role)) = self.pi_file(&sibling, &key.host)
+            {
+                self.fold_file(&sibling, owner, &role, stamp);
+            }
         }
-        if structural_lineage.is_some() {
-            session.structural_lineage = structural_lineage;
-            session.structural_root = false;
-        } else if session.structural_lineage.is_none() {
-            session.structural_root = true;
-        }
-        Some((key, FileRole::Pi { run_id }))
+        true
     }
 
     fn remove_pi_session(&mut self, key: &SessionKey) -> bool {
@@ -919,11 +1055,13 @@ impl LiveTracker {
             state.ended.remove(&key);
             let session = state.sessions.entry(key).or_default();
             changed = true;
-            advance(&mut session.last_activity, occurred_at);
-            session.started_at.get_or_insert(origin_at);
+            let floor = session.record_pi_lifecycle_floor(origin_at, occurred_at);
             if let Some(cwd) = observed_root_cwd(recovered.cwd.as_deref()) {
+                floor.cwd = Some(cwd.clone());
                 session.cwd = Some(cwd);
             }
+            advance(&mut session.last_activity, occurred_at);
+            session.started_at.get_or_insert(origin_at);
             session.ephemeral = false;
             session.recovering = true;
             session.pi_occurrence = Some(occurrence);
@@ -993,6 +1131,7 @@ impl LiveTracker {
                     })
                     || session.lineage.as_ref() != Some(&lineage)
                     || session.agent_role != *agent_role;
+                session.record_pi_lifecycle_floor(origin_at, occurred_at);
                 session.started_at.get_or_insert(origin_at);
                 session.ephemeral = false;
                 session.recovering = recovering;
@@ -1020,6 +1159,7 @@ impl LiveTracker {
                     || (agent_role.is_some() && session.agent_role != *agent_role);
                 session.pi_occurrence = Some(occurrence);
                 session.lineage = Some(lineage);
+                session.record_pi_lifecycle_floor(origin_at, occurred_at);
                 if agent_role.is_some() {
                     session.agent_role = agent_role.clone();
                 }
@@ -1122,6 +1262,9 @@ impl LiveTracker {
                 return false;
             }
             let changed = session.recovering;
+            if let Some(floor) = &mut session.pi_lifecycle_floor {
+                advance(&mut floor.activity, at);
+            }
             session.recovering = false;
             advance(&mut session.last_activity, at) || changed
         })
@@ -1296,22 +1439,31 @@ impl LiveTracker {
                 if !state.accepts(provider.as_str()) {
                     continue;
                 }
-                let Some((key, role)) = state.session_file(&path, provider, host, now) else {
+                let Some(stamp) = FileStamp::at(&path) else {
                     continue;
+                };
+                if provider == IntegrationProvider::Pi {
+                    changed |= state.discard_replaced_pi_file(&path, stamp);
+                }
+                let (key, role) = match state.session_file(&path, provider, host, now, stamp) {
+                    Ok(file) => file,
+                    Err(FoldSkip::Keep) => continue,
+                    Err(FoldSkip::WithdrawCodex) => {
+                        changed |= state.discard_codex_rollout(&path);
+                        continue;
+                    }
                 };
                 // The transcript walker enumerates agent transcripts but not
                 // the journals that close them, so a workflow agent brings its
                 // own closure evidence along.
                 if let FileRole::Agent { workflow: true, .. } = role
-                    && let Some(parent) = path.parent()
+                    && let Some(journal) = path.parent().map(|parent| parent.join(WORKFLOW_JOURNAL))
+                    && let Some(journal_stamp) = FileStamp::at(&journal)
                 {
-                    changed |= state.fold_file(
-                        &parent.join(WORKFLOW_JOURNAL),
-                        key.clone(),
-                        &FileRole::Journal,
-                    );
+                    changed |=
+                        state.fold_file(&journal, key.clone(), &FileRole::Journal, journal_stamp);
                 }
-                changed |= state.fold_file(&path, key, &role);
+                changed |= state.fold_file(&path, key, &role, stamp);
             }
         }
         if changed {
@@ -1323,8 +1475,8 @@ impl LiveTracker {
     ///
     /// This is the cold start, the overflow recovery, and the periodic backstop
     /// for missed filesystem events: every enumerated transcript written inside
-    /// the idle window whose length has moved past its consumed offset is
-    /// folded, and idle sessions are released.
+    /// the idle window is checked for replacement or appended bytes, and idle
+    /// sessions are released.
     pub(crate) fn sweep(&self, now: DateTime<Utc>) {
         let mut roots = vec![
             (
@@ -1836,7 +1988,12 @@ fn modified_within_idle_window(path: &Path, now: DateTime<Utc>) -> bool {
 /// Both rules read the same record, so the line is parsed once here: rollouts
 /// carry whole-file `world_state` snapshots, and the cheap substring test keeps
 /// those megabytes out of the JSON parser to begin with.
-fn fold_codex_line(line: &str, session: &mut LiveSession, agent_id: Option<&str>) -> bool {
+fn fold_codex_line(
+    line: &str,
+    session: &mut LiveSession,
+    agent_id: Option<&str>,
+    rollout_activity: &mut DateTime<Utc>,
+) -> bool {
     if !line.contains(CODEX_EVENT_RECORD) && !line.contains(CODEX_RESPONSE_ITEM_RECORD) {
         return false;
     }
@@ -1850,6 +2007,7 @@ fn fold_codex_line(line: &str, session: &mut LiveSession, agent_id: Option<&str>
         }
     };
     if let Some(timestamp) = codex_activity_timestamp(&record) {
+        advance(rollout_activity, timestamp);
         changed |= advance(&mut session.last_activity, timestamp);
         agent_activity(session, timestamp);
     }
@@ -1888,11 +2046,12 @@ fn fold_pi_line(line: &str, session: &mut LiveSession, run_id: Option<&str>) -> 
             let Some(message) = record.message else {
                 return false;
             };
+            let timestamp = record.timestamp.as_deref().and_then(utc);
             if message
                 .role
                 .as_deref()
                 .is_some_and(|role| PI_ACTIVITY_ROLES.contains(&role))
-                && let Some(timestamp) = record.timestamp.as_deref().and_then(utc)
+                && let Some(timestamp) = timestamp
             {
                 changed |= advance(&mut session.last_activity, timestamp);
             }
@@ -1909,6 +2068,7 @@ fn fold_pi_line(line: &str, session: &mut LiveSession, run_id: Option<&str>) -> 
             }
             changed |= pi_model(
                 session,
+                timestamp,
                 message.provider.as_deref(),
                 message.model.as_deref(),
             );
@@ -1928,6 +2088,7 @@ fn fold_pi_line(line: &str, session: &mut LiveSession, run_id: Option<&str>) -> 
         PI_MODEL_CHANGE_RECORD => {
             changed |= pi_model(
                 session,
+                record.timestamp.as_deref().and_then(utc),
                 record.provider.as_deref(),
                 record.model_id.as_deref(),
             );
@@ -1955,7 +2116,15 @@ fn fold_pi_line(line: &str, session: &mut LiveSession, run_id: Option<&str>) -> 
 
 /// Record the model a Pi entry names, through the same validation the pushed
 /// model event passes, and never clobber a known model with an absent one.
-fn pi_model(session: &mut LiveSession, provider: Option<&str>, model: Option<&str>) -> bool {
+fn pi_model(
+    session: &mut LiveSession,
+    timestamp: Option<DateTime<Utc>>,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> bool {
+    if timestamp < session.pi_model_at {
+        return false;
+    }
     // `pi_model_id` also rejects a padded provider and validates the combined
     // identifier after its individual dimensions. Keep file-derived models on
     // that same boundary as pushed models.
@@ -1969,6 +2138,8 @@ fn pi_model(session: &mut LiveSession, provider: Option<&str>, model: Option<&st
     if crate::model_usage::validate_model_id(&format!("{provider}/{model}")).is_err() {
         return false;
     }
+    // A later confirmation of the same model also outranks older sibling entries.
+    session.pi_model_at = timestamp;
     if session.model_provider.as_deref() == Some(provider.as_str())
         && session.model.as_deref() == Some(model.as_str())
     {
@@ -2147,8 +2318,7 @@ struct JournalRecord {
     agent_id: Option<String>,
 }
 
-/// The `session_meta` record every Codex rollout opens with. It is written once
-/// at thread creation, so a re-read always yields the same answer.
+/// Identity and origin from the current rollout generation.
 #[derive(Clone)]
 struct CodexHead {
     session_id: String,
@@ -2162,6 +2332,32 @@ struct CodexHead {
     model: Option<String>,
     cwd: Option<String>,
     started_at: Option<DateTime<Utc>>,
+}
+
+impl CodexHead {
+    fn apply_to(&self, session: &mut LiveSession) -> Option<&str> {
+        if self.subagent {
+            let agent = session.agents.entry(self.session_id.clone()).or_default();
+            agent.agent_type = observed_agent_type(self.agent_label.as_deref());
+            agent.model.clone_from(&self.model);
+            // The thread start is the abandonment floor even in a turn without content.
+            if let Some(start) = self.started_at {
+                advance(&mut agent.last_activity, start);
+            }
+            return Some(&self.session_id);
+        }
+        if session.started_at.is_none() {
+            session.started_at = self.started_at;
+            session.cwd = observed_root_cwd(self.cwd.as_deref());
+        }
+        if let Some(start) = self.started_at {
+            advance(&mut session.last_activity, start);
+        }
+        if let Some(model) = &self.model {
+            session.model.get_or_insert_with(|| model.clone());
+        }
+        None
+    }
 }
 
 const PI_MESSAGE_RECORD: &str = "message";
@@ -2281,53 +2477,45 @@ fn claude_agent_id(path: &Path) -> Option<String> {
 /// chain is reached again from every sub-agent under it.
 fn codex_head(
     thread_id: &str,
-    index: &HashMap<String, PathBuf>,
-    heads: &mut HashMap<String, Option<CodexHead>>,
-) -> Option<CodexHead> {
-    if let Some(cached) = heads.get(thread_id) {
-        return cached.clone();
+    path: &Path,
+    heads: &mut HashMap<String, (FileStamp, Option<CodexHead>)>,
+    stamp: FileStamp,
+) -> Result<CodexHead, FoldSkip> {
+    if let Some((previous, cached)) = heads.get_mut(thread_id) {
+        // A subagent's first turn_context can trail its header by seconds. Retry
+        // on growth only while new bytes could still enter the model window.
+        let pending = previous.len <= CODEX_HEAD_SCAN_BYTES
+            && cached
+                .as_ref()
+                .is_none_or(|head| head.subagent && head.model.is_none());
+        if *previous == stamp || (!pending && stamp.continues(*previous)) {
+            *previous = stamp;
+            return cached.clone().ok_or(FoldSkip::WithdrawCodex);
+        }
     }
-    // A thread the index does not hold is not memoised: the answer belongs to
-    // the index rather than to the file, and a caller that indexes as it goes
-    // would otherwise cache a miss that a later entry resolves.
-    let path = index.get(thread_id)?;
-    let head = read_codex_head(path);
-    // A spawned rollout states its model in a `turn_context` the head read can
-    // beat: it trails `session_meta` by 7ms at p50 but by 1.0s at p90 and 3.4s
-    // at the tail, while the watcher dispatches within a second of the first
-    // write. Caching that miss would leave a quarter of Codex sub-agents
-    // unlabelled for life, so the answer is left uncached for a later event to
-    // re-read, the way a `.meta.json` that lost the same race is retried.
-    if head
-        .as_ref()
-        .is_some_and(|head| head.subagent && head.model.is_none() && within_head_window(path))
-    {
-        return head;
-    }
-    heads.insert(thread_id.to_owned(), head.clone());
-    head
-}
-
-/// Whether appended bytes could still reach the head read's scan window.
-///
-/// The model scan is bounded to [`CODEX_HEAD_SCAN_BYTES`], so once a rollout has
-/// outgrown that budget a re-read covers bytes it has already rejected and the
-/// missing model is the final answer rather than a pending one. Bounding the
-/// retry this way costs a `stat` and needs no attempt counter.
-fn within_head_window(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|metadata| metadata.len() <= CODEX_HEAD_SCAN_BYTES)
+    let file = stamp.open(path).ok_or(FoldSkip::Keep)?;
+    let head = read_codex_head(file, stamp.len).map_err(|_| FoldSkip::Keep)?;
+    heads.insert(thread_id.to_owned(), (stamp, head.clone()));
+    head.ok_or(FoldSkip::WithdrawCodex)
 }
 
 /// Identity comes from [`crate::transcript_identity::codex_metadata`], the same
 /// parser retained ingest uses, so which field names the spawning parent is
 /// decided in one place. Only the two fields that parser has no use for — the
 /// thread's own clock and its declared role — are read from the record here.
-fn read_codex_head(path: &Path) -> Option<CodexHead> {
-    let mut reader = BufReader::new(File::open(path).ok()?);
-    let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
-    let record = serde_json::from_str::<serde_json::Value>(&line).ok()?;
-    let metadata = crate::transcript_identity::codex_metadata(&record)?;
+fn read_codex_head(file: File, length: u64) -> std::io::Result<Option<CodexHead>> {
+    let mut reader = BufReader::new(file.take(length));
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line)?;
+    if line.last() != Some(&b'\n') {
+        return Ok(None);
+    }
+    let Ok(record) = serde_json::from_slice::<serde_json::Value>(&line) else {
+        return Ok(None);
+    };
+    let Some(metadata) = crate::transcript_identity::codex_metadata(&record) else {
+        return Ok(None);
+    };
     // The head's identity fields — including the `source.subagent.thread_spawn`
     // walk behind `agent_role` and the nickname behind it — are read by
     // `codex_metadata`. Only the turn timestamp is read here, and only because
@@ -2338,18 +2526,18 @@ fn read_codex_head(path: &Path) -> Option<CodexHead> {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
     };
-    Some(CodexHead {
+    Ok(Some(CodexHead {
         session_id: metadata.source_session_id,
         parent_id: metadata.parent_chain_id,
         subagent: metadata.is_spawn,
         agent_label: metadata.agent_role.or(metadata.agent_nickname),
-        model: read_codex_model(reader),
+        model: read_codex_model(reader.take(CODEX_HEAD_SCAN_BYTES))?,
         cwd: metadata.cwd.map(|cwd| cwd.to_string_lossy().into_owned()),
         started_at: timestamp(record.get("payload"))
             .or_else(|| timestamp(Some(&record)))
             .as_deref()
             .and_then(utc),
-    })
+    }))
 }
 
 /// The first model a rollout's `turn_context` records name, read from the same
@@ -2361,21 +2549,23 @@ fn read_codex_head(path: &Path) -> Option<CodexHead> {
 /// differed from the first one its file names, and 591 of 600 name exactly one
 /// model for their whole life. The read stops at the first hit, so the common
 /// case costs the handful of lines before it rather than the whole window.
-fn read_codex_model(reader: impl BufRead) -> Option<String> {
-    let mut line = String::new();
-    let mut reader = reader.take(CODEX_HEAD_SCAN_BYTES);
+fn read_codex_model(mut reader: impl BufRead) -> std::io::Result<Option<String>> {
+    let mut bytes = Vec::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => return None,
-            Ok(_) => {}
+        bytes.clear();
+        reader.read_until(b'\n', &mut bytes)?;
+        if bytes.last() != Some(&b'\n') {
+            return Ok(None);
         }
+        let Ok(line) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
         // Rollouts carry whole-file `world_state` snapshots, so the cheap
         // substring test keeps those megabytes out of the JSON parser.
         if !line.contains(CODEX_TURN_CONTEXT_RECORD) {
             continue;
         }
-        let Ok(record) = serde_json::from_str::<CodexEventRecord>(&line) else {
+        let Ok(record) = serde_json::from_str::<CodexEventRecord>(line) else {
             continue;
         };
         if record.kind != CODEX_TURN_CONTEXT_RECORD {
@@ -2387,7 +2577,7 @@ fn read_codex_model(reader: impl BufRead) -> Option<String> {
             .and_then(|payload| payload.get("model"))
             .and_then(serde_json::Value::as_str)
         {
-            return crate::model_usage::validate_model_id(model).ok();
+            return Ok(crate::model_usage::validate_model_id(model).ok());
         }
     }
 }
@@ -2402,20 +2592,43 @@ fn read_codex_model(reader: impl BufRead) -> Option<String> {
 fn codex_root(
     head: &CodexHead,
     index: &HashMap<String, PathBuf>,
-    heads: &mut HashMap<String, Option<CodexHead>>,
-) -> Option<String> {
+    heads: &mut HashMap<String, (FileStamp, Option<CodexHead>)>,
+    previous_root: Option<&str>,
+) -> Result<String, FoldSkip> {
     let mut current = head.clone();
+    let mut required_root = None;
     let mut depth = 0;
     let mut seen = HashSet::from([current.session_id.clone()]);
     while current.subagent {
-        let parent_id = current.parent_id.clone()?;
+        let parent_id = current.parent_id.clone().ok_or(FoldSkip::WithdrawCodex)?;
         if !seen.insert(parent_id.clone()) || depth >= MAX_CODEX_SPAWN_DEPTH {
-            return None;
+            return Err(FoldSkip::WithdrawCodex);
         }
         depth += 1;
-        current = codex_head(&parent_id, index, heads)?;
+        let path = index.get(&parent_id).ok_or(FoldSkip::WithdrawCodex)?;
+        current = match std::fs::metadata(path) {
+            Ok(metadata) => {
+                codex_head(&parent_id, path, heads, FileStamp::from_metadata(metadata))?
+            }
+            // An archived ancestor must not strand a live child's turn completion.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                required_root = Some(previous_root.ok_or(FoldSkip::WithdrawCodex)?);
+                heads
+                    .get(&parent_id)
+                    .and_then(|(_, head)| head.clone())
+                    .ok_or(FoldSkip::WithdrawCodex)?
+            }
+            Err(_) => return Err(FoldSkip::Keep),
+        };
+        // The filename locates a candidate; only its header can prove this edge.
+        if current.session_id != parent_id {
+            return Err(FoldSkip::WithdrawCodex);
+        }
     }
-    Some(current.session_id)
+    if required_root.is_some_and(|root| root != current.session_id) {
+        return Err(FoldSkip::WithdrawCodex);
+    }
+    Ok(current.session_id)
 }
 
 /// Timestamp carried by user, assistant, reasoning, or tool content.
@@ -2447,14 +2660,14 @@ fn codex_activity_timestamp(record: &CodexEventRecord) -> Option<DateTime<Utc>> 
 }
 
 /// Read a bounded transcript tail and discard its first partial record.
-fn read_codex_tail(path: &Path) -> Option<(Vec<u8>, u64, bool, usize)> {
-    let mut file = File::open(path).ok()?;
-    let length = file.metadata().ok()?.len();
+fn read_codex_tail(file: &mut File, length: u64) -> Option<(Vec<u8>, u64, bool)> {
     let start = length.saturating_sub(CODEX_TAIL_SCAN_BYTES);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut window = Vec::new();
-    file.read_to_end(&mut window).ok()?;
-    let scanned = window.len();
+    file.take(length - start).read_to_end(&mut window).ok()?;
+    if window.len() as u64 != length - start {
+        return None;
+    }
     let truncated = start > 0;
     let mut body_offset = start;
     if truncated {
@@ -2463,10 +2676,11 @@ fn read_codex_tail(path: &Path) -> Option<(Vec<u8>, u64, bool, usize)> {
             body_offset += newline as u64 + 1;
         } else {
             window.clear();
-            body_offset = length;
+            // No record boundary in budget: retry the bounded cold window on growth.
+            body_offset = 0;
         }
     }
-    Some((window, body_offset, truncated, scanned))
+    Some((window, body_offset, truncated))
 }
 
 /// The turn boundary a rollout line carries: whether it opens a turn, and when
@@ -2495,38 +2709,30 @@ fn read_agent_meta(transcript: &Path) -> Option<AgentMeta> {
 /// Hand every line appended since `offset` to `handle`, then advance `offset`.
 ///
 /// A trailing line without its newline is a record still being written, so it
-/// is left unconsumed for the next pass instead of being parsed in half. A file
-/// shorter than the offset was rewritten rather than appended to, so it restarts
-/// from the beginning.
-fn read_appended(path: &Path, offset: &mut u64, mut handle: impl FnMut(&str)) {
-    let Ok(file) = File::open(path) else {
-        return;
-    };
-    let Ok(length) = file.metadata().map(|metadata| metadata.len()) else {
-        return;
-    };
-    if length < *offset {
-        *offset = 0;
+/// is left unconsumed until the file grows. I/O failures retry the same offset;
+/// invalid UTF-8 in a complete record cannot strand the following records.
+fn read_appended(
+    mut file: File,
+    length: u64,
+    offset: &mut u64,
+    mut handle: impl FnMut(&str),
+) -> bool {
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        return false;
     }
-    if length == *offset {
-        return;
-    }
-    let mut reader = BufReader::new(file);
-    if reader.seek(SeekFrom::Start(*offset)).is_err() {
-        return;
-    }
-    let mut line = String::new();
+    let mut reader = BufReader::new(file.take(length - *offset));
+    let mut line = Vec::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                if !line.ends_with('\n') {
-                    break;
-                }
-                *offset += read as u64;
-                handle(&line);
-            }
+        let Ok(read) = reader.read_until(b'\n', &mut line) else {
+            return false;
+        };
+        if line.last() != Some(&b'\n') {
+            return *offset + read as u64 == length;
+        }
+        *offset += read as u64;
+        if let Ok(line) = std::str::from_utf8(&line) {
+            handle(line);
         }
     }
 }

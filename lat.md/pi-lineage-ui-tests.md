@@ -26,7 +26,7 @@ Two generic live Pi children render as linked sessions without agent wording; ex
 
 ## Linked Session Model Label
 
-A live linked child's model id renders through the same short family label as the agent rail immediately above it, keeping the raw id in the chip's accessible label. A child with no known model still falls back to its truncated session id.
+A live linked child shows the same model family and version as the agent rail above it. The accessible label keeps the raw id. A child with no known model falls back to its truncated session id.
 
 ## Singular Linked Session Copy
 

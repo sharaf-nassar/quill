@@ -457,24 +457,26 @@ function SessionIdentity({ row }: { row: RowModel }) {
   const linkedCount = row.linkedSessions?.length ?? 0;
   return (
     <span className="wg-row-session-identity">
-      <RowName row={row} />
-      {row.chip && (
-        <span
-          className="wg-row-session-provider wg-row-datum"
-          data-tone={row.chip.tone}
-          data-tooltip="Provider"
-          aria-label={row.chipLabel}
-        >
-          {row.chip.text}
-        </span>
-      )}
+      <span className="wg-row-session-project">
+        <RowName row={row} />
+        {row.chip && (
+          <span
+            className="wg-row-session-provider wg-row-datum"
+            data-tone={row.chip.tone}
+            data-tooltip="Provider"
+            aria-label={row.chipLabel}
+          >
+            {row.chip.text}
+          </span>
+        )}
+      </span>
       {row.model && (
         <span
           className="wg-row-session-model wg-row-datum"
           data-tooltip={row.model.id}
           aria-label={`Model ${row.model.id}`}
         >
-          {row.model.label}
+          <span>{row.model.label}</span>
         </span>
       )}
       {row.parentSessionId && (
@@ -577,7 +579,6 @@ function sessionRow(row: SessionBreakdown, nowMs: number): RowModel {
     : `Last active ${activity}`;
   const agents = live
     ? formatObservedSessionAgents(
-        row.provider,
         row.observed_agents,
         row.runtime_as_of_ms,
         nowMs,
@@ -596,7 +597,7 @@ function sessionRow(row: SessionBreakdown, nowMs: number): RowModel {
     nowMs,
   );
   const model = row.model_id !== null
-    ? { label: formatSessionModel(row.provider, row.model_id), id: row.model_id }
+    ? { label: formatSessionModel(row.model_id), id: row.model_id }
     : undefined;
   return {
     key: `${row.provider}:${row.hostname}:${row.session_id}`,
@@ -648,7 +649,7 @@ function sessionRow(row: SessionBreakdown, nowMs: number): RowModel {
             modelId: session.model_id,
             label: session.model_id === null
               ? session.session_id.slice(0, 8)
-              : formatSessionModel(row.provider, session.model_id),
+              : formatSessionModel(session.model_id),
           }))
         : undefined,
     value: metrics.tokens,
@@ -783,13 +784,12 @@ function UsageView({ range, webSurface = false }: UsageViewProps) {
     const totals = bucketTotals(series);
     return {
       series,
-      // Compact legend beside the toggle: models collapse to the same short
-      // family name the agent rail uses, everything else keeps its label.
+      // Model legends share the agent rail's compact family and version.
       legend: source.series.map((entry) => ({
         id: entry.id,
         label:
           chartDimension === "models"
-            ? formatSessionModel(entry.provider as IntegrationProvider, entry.label)
+            ? formatSessionModel(entry.label)
             : entry.label,
         color: entry.color,
       })),

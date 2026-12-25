@@ -35,10 +35,11 @@ test("reverse scan recovers the newest valid token_count event", () => {
       "",
     ].join("\n"));
 
+    // The later total has no adjacent cumulative baseline.
     assert.deepEqual(findLastUsage(transcript), {
-      input_tokens: 12,
-      cached_input_tokens: 6,
-      output_tokens: 34,
+      input_tokens: 1,
+      cached_input_tokens: 0,
+      output_tokens: 1,
     });
   } finally {
     rmSync(dir, { force: true, recursive: true });
@@ -64,7 +65,7 @@ test("payload maps cached input tokens and keeps cwd optional", () => {
       provider: "codex",
       session_id: "s",
       hostname: "configured-host",
-      input_tokens: 12,
+      input_tokens: 6,
       output_tokens: 34,
       cache_creation_input_tokens: 0,
       cache_read_input_tokens: 6,

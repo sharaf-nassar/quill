@@ -428,14 +428,21 @@ pub(crate) fn codex_metadata(record: &Value) -> Option<CodexMetadata> {
 pub(crate) fn resolve_codex_native_identity(
     records: &[JsonlRecord],
 ) -> Result<NativeChainIdentity, IdentityError> {
+    resolve_codex_metadata(
+        records
+            .iter()
+            .filter_map(|record| codex_metadata(&record.value)),
+    )
+}
+
+pub(crate) fn resolve_codex_metadata(
+    records: impl IntoIterator<Item = CodexMetadata>,
+) -> Result<NativeChainIdentity, IdentityError> {
     let mut native: Option<CodexMetadata> = None;
     let mut expected_ancestors = HashSet::<String>::new();
     let mut declared_identities = HashMap::<String, CodexDeclaredIdentity>::new();
 
-    for metadata in records
-        .iter()
-        .filter_map(|record| codex_metadata(&record.value))
-    {
+    for metadata in records {
         let Some(child) = &mut native else {
             if let Some(parent) = &metadata.parent_chain_id {
                 expected_ancestors.insert(parent.clone());

@@ -62,34 +62,34 @@ test("extrapolates runtime from producer time without running backward", () => {
 
 // @lat: [[live-subagent-count-tests#Live Subagent Count Tests#Sessions Agent Runtime Rows]]
 test("formats every open agent with ordered model and runtime identity", () => {
-	assert.deepEqual(formatObservedSessionAgents("claude", null, 1_000, 3_000), []);
+	assert.deepEqual(formatObservedSessionAgents(null, 1_000, 3_000), []);
 	// No agent here has a folded model yet, so the whole rail is empty rather
 	// than falling back to role or "?" chips: downstream this is what makes
 	// ActiveAgentRail render no rail at all.
-	assert.deepEqual(formatObservedSessionAgents("claude", [
+	assert.deepEqual(formatObservedSessionAgents([
 		{ agent_id: "a", model_id: null, agent_type: null, runtime_secs: 1, runtime_active: true },
 		{ agent_id: "b", model_id: null, agent_type: "researcher", runtime_secs: 2, runtime_active: false },
 	], 1_000, 3_000), []);
-	assert.deepEqual(formatObservedSessionAgents("claude", [
+	assert.deepEqual(formatObservedSessionAgents([
 		{ agent_id: "sonnet", model_id: "claude-sonnet-4-6", agent_type: null, runtime_secs: null, runtime_active: true },
 		{ agent_id: "opus-b", model_id: "claude-opus-4-6", agent_type: null, runtime_secs: 272, runtime_active: false },
 		{ agent_id: "opus-a", model_id: "claude-opus-4-6", agent_type: null, runtime_secs: 3_840, runtime_active: true },
 	], 1_000, 3_000), [
 		{
 			agentId: "opus-a",
-			model: "Opus",
+			model: "Opus 4.6",
 			runtime: "1h 4m",
 			ariaLabel: "claude-opus-4-6, agent opus-a, 1h 4m active runtime",
 		},
 		{
 			agentId: "opus-b",
-			model: "Opus",
+			model: "Opus 4.6",
 			runtime: "4m 32s",
 			ariaLabel: "claude-opus-4-6, agent opus-b, 4m 32s active runtime",
 		},
 		{
 			agentId: "sonnet",
-			model: "Sonnet",
+			model: "Sonnet 4.6",
 			runtime: "—",
 			ariaLabel: "claude-sonnet-4-6, agent sonnet, runtime unavailable",
 		},
@@ -97,16 +97,16 @@ test("formats every open agent with ordered model and runtime identity", () => {
 	// An unfolded agent (no model yet) is omitted entirely, so a mixed rail
 	// keeps only its folded agents, still in correct rank order.
 	assert.deepEqual(
-		formatObservedSessionAgents("codex", [
+		formatObservedSessionAgents([
 			{ agent_id: "luna", model_id: "gpt-5.6-luna", agent_type: null, runtime_secs: 1, runtime_active: true },
 			{ agent_id: "unknown", model_id: null, agent_type: null, runtime_secs: 2, runtime_active: false },
 			{ agent_id: "terra", model_id: "gpt-5.6-terra", agent_type: null, runtime_secs: 3, runtime_active: false },
 			{ agent_id: "sol", model_id: "gpt-5.6-sol", agent_type: null, runtime_secs: 4, runtime_active: true },
 		], 1_000, 3_000).map(({ agentId, model, runtime }) => ({ agentId, model, runtime })),
 		[
-			{ agentId: "sol", model: "Sol", runtime: "6s" },
-			{ agentId: "terra", model: "Terra", runtime: "3s" },
-			{ agentId: "luna", model: "Luna", runtime: "3s" },
+			{ agentId: "sol", model: "Sol 5.6", runtime: "6s" },
+			{ agentId: "terra", model: "Terra 5.6", runtime: "3s" },
+			{ agentId: "luna", model: "Luna 5.6", runtime: "3s" },
 		],
 	);
 });
@@ -115,25 +115,25 @@ test("formats every open agent with ordered model and runtime identity", () => {
 // @lat: [[pi-lineage-ui-tests#Pi Lineage UI Tests#Agent Role Identity]]
 test("Pi agent rails reuse native model family labels", () => {
 	assert.deepEqual(
-		formatObservedSessionAgents("pi", [
+		formatObservedSessionAgents([
 			{ agent_id: "sol", model_id: "gpt-5.6-sol", agent_type: null, runtime_secs: 1, runtime_active: false },
 			{ agent_id: "opus", model_id: "claude-opus-5", agent_type: null, runtime_secs: 1, runtime_active: false },
 		], 1_000, 3_000).map(({ model, ariaLabel }) => ({ model, ariaLabel })),
 		[
-			{ model: "Opus", ariaLabel: "claude-opus-5, agent opus, 1s active runtime" },
-			{ model: "Sol", ariaLabel: "gpt-5.6-sol, agent sol, 1s active runtime" },
+			{ model: "Opus 5", ariaLabel: "claude-opus-5, agent opus, 1s active runtime" },
+			{ model: "Sol 5.6", ariaLabel: "gpt-5.6-sol, agent sol, 1s active runtime" },
 		],
 	);
 	// A validated launcher role arrives as the agent type: the chip keeps the
 	// model family ordering while the label names both role and raw model.
 	assert.deepEqual(
-		formatObservedSessionAgents("pi", [
+		formatObservedSessionAgents([
 			{ agent_id: "researcher", model_id: "gpt-5.6-sol", agent_type: "researcher", runtime_secs: 1, runtime_active: false },
 			{ agent_id: "reviewer", model_id: "claude-opus-5", agent_type: "reviewer", runtime_secs: 1, runtime_active: false },
 		], 1_000, 3_000).map(({ model, ariaLabel }) => ({ model, ariaLabel })),
 		[
-			{ model: "Opus", ariaLabel: "reviewer · claude-opus-5, agent reviewer, 1s active runtime" },
-			{ model: "Sol", ariaLabel: "researcher · gpt-5.6-sol, agent researcher, 1s active runtime" },
+			{ model: "Opus 5", ariaLabel: "reviewer · claude-opus-5, agent reviewer, 1s active runtime" },
+			{ model: "Sol 5.6", ariaLabel: "researcher · gpt-5.6-sol, agent researcher, 1s active runtime" },
 		],
 	);
 });
@@ -141,7 +141,7 @@ test("Pi agent rails reuse native model family labels", () => {
 // @lat: [[live-subagent-count-tests#Live Subagent Count Tests#Agent Rail Tooltip Identity]]
 test("agent tooltips name the agent alongside its model, and omit agents with no model yet", () => {
 	assert.deepEqual(
-		formatObservedSessionAgents("codex", [
+		formatObservedSessionAgents([
 			{ agent_id: "a", model_id: "gpt-5.6-sol", agent_type: "Curie", runtime_secs: 1, runtime_active: false },
 			{ agent_id: "b", model_id: "gpt-5.6-sol", agent_type: null, runtime_secs: 1, runtime_active: false },
 			// c has a role but no model; d has neither. Both are omitted below:
@@ -153,8 +153,8 @@ test("agent tooltips name the agent alongside its model, and omit agents with no
 		[
 			// Both known: the chip still shows the model, so the name is only
 			// readable in the tooltip.
-			{ agentId: "a", model: "Sol", ariaLabel: "Curie · gpt-5.6-sol, agent a, 1s active runtime" },
-			{ agentId: "b", model: "Sol", ariaLabel: "gpt-5.6-sol, agent b, 1s active runtime" },
+			{ agentId: "a", model: "Sol 5.6", ariaLabel: "Curie · gpt-5.6-sol, agent a, 1s active runtime" },
+			{ agentId: "b", model: "Sol 5.6", ariaLabel: "gpt-5.6-sol, agent b, 1s active runtime" },
 		],
 	);
 });
@@ -187,7 +187,6 @@ test("Sessions fixtures expose lifetime and current-turn runtime evidence", () =
 	assert.equal(liveAgents.current_turn_runtime_active, true);
 	assert.equal(liveAgents.agent_runtime_secs, 4_212);
 	assert.equal(formatObservedSessionAgents(
-		liveAgents.provider,
 		liveAgents.observed_agents,
 		liveAgents.runtime_as_of_ms,
 		Date.now(),

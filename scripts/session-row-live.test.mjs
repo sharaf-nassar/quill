@@ -112,7 +112,7 @@ test("session identity places the full provider name directly after the session 
 
 	assert.match(
 		claude,
-		/^<span class="wg-row-session-identity"><span class="wg-row-name-tip[\s\S]*<span class="wg-row-session-provider wg-row-datum"[^>]*aria-label="Provider CLAUDE">CLAUDE<\/span>/,
+		/^<span class="wg-row-session-identity"><span class="wg-row-session-project"><span class="wg-row-name-tip[\s\S]*<span class="wg-row-session-provider wg-row-datum"[^>]*aria-label="Provider CLAUDE">CLAUDE<\/span>/,
 	);
 	assert.match(markup("codex"), /aria-label="Provider CODEX">CODEX<\/span>/);
 	assert.match(markup("mini_max"), /aria-label="Provider MINIMAX">MINIMAX<\/span>/);
@@ -121,26 +121,24 @@ test("session identity places the full provider name directly after the session 
 	// A row with no known model renders nothing extra: no placeholder element.
 	assert.doesNotMatch(claude, /wg-row-session-model/);
 
-	// The short model family label renders right after the provider chip, with
-	// the raw id retained in its tooltip and accessible label — the same
-	// labels `formatObservedSessionAgents` produces for the agent rail.
+	// The family and version follow the provider chip. Tooltip and ARIA keep the raw id.
 
 	// Pi row carrying a Claude-family id.
 	assert.match(
 		markup("pi", "claude-opus-5"),
-		/<span class="wg-row-session-provider wg-row-datum"[^>]*>PI<\/span><span class="wg-row-session-model wg-row-datum" data-tooltip="claude-opus-5" aria-label="Model claude-opus-5">Opus<\/span>/,
+		/<span class="wg-row-session-provider wg-row-datum"[^>]*>PI<\/span><\/span><span class="wg-row-session-model wg-row-datum" data-tooltip="claude-opus-5" aria-label="Model claude-opus-5"><span>Opus 5<\/span><\/span>/,
 	);
 
 	// Pi row carrying a Codex-family id.
 	assert.match(
 		markup("pi", "gpt-5.6-sol"),
-		/<span class="wg-row-session-provider wg-row-datum"[^>]*>PI<\/span><span class="wg-row-session-model wg-row-datum" data-tooltip="gpt-5\.6-sol" aria-label="Model gpt-5\.6-sol">Sol<\/span>/,
+		/<span class="wg-row-session-provider wg-row-datum"[^>]*>PI<\/span><\/span><span class="wg-row-session-model wg-row-datum" data-tooltip="gpt-5\.6-sol" aria-label="Model gpt-5\.6-sol"><span>Sol 5\.6<\/span><\/span>/,
 	);
 
 	// Native Claude row.
 	assert.match(
 		markup("claude", "claude-sonnet-4-6"),
-		/<span class="wg-row-session-provider wg-row-datum"[^>]*>CLAUDE<\/span><span class="wg-row-session-model wg-row-datum" data-tooltip="claude-sonnet-4-6" aria-label="Model claude-sonnet-4-6">Sonnet<\/span>/,
+		/<span class="wg-row-session-provider wg-row-datum"[^>]*>CLAUDE<\/span><\/span><span class="wg-row-session-model wg-row-datum" data-tooltip="claude-sonnet-4-6" aria-label="Model claude-sonnet-4-6"><span>Sonnet 4\.6<\/span><\/span>/,
 	);
 });
 

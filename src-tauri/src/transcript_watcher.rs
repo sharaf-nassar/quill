@@ -669,15 +669,51 @@ fn admit_model_recovery_sources(
     }
 }
 
+fn prune_missing_model_sources(
+    app: &tauri::AppHandle,
+    storage: &crate::storage::Storage,
+    roots: &[crate::sessions::ProviderSourceRoot],
+    permit: &mut crate::model_usage::ModelUsageRunnerPermit,
+) {
+    let snapshot = match crate::model_usage::read_model_analytics_event_snapshot(storage) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            log::warn!("Transcript watcher model prune unavailable: {error}");
+            return;
+        }
+    };
+    let mut changed = false;
+    for root in roots {
+        match crate::with_ingest_write_permit(|| {
+            storage.prune_model_sources_for_inventory(root, permit)
+        }) {
+            Ok(result) => changed |= result.data_changed,
+            Err(error) => log::warn!(
+                "Transcript watcher {} model prune failed: {error}",
+                root.provider.as_str()
+            ),
+        }
+    }
+    if changed {
+        crate::model_usage::emit_model_analytics_updated(app, &snapshot, true);
+    }
+}
+
 fn reconcile_all(app: &tauri::AppHandle, watermark: std::time::SystemTime) {
     let result = crate::get_storage().and_then(|storage| {
         let index = app.try_state::<crate::sessions::SessionIndexState>();
         let mut inventory = None;
+        // Inventory through prune is one model-runner operation. If live work or
+        // backfill owns it, keep transcript recovery running and retry next pass.
+        let model_permit = crate::model_usage::try_acquire_model_usage_runner();
         let result = crate::transcript_analytics::run_locked_transcript_analytics_recovery(
             storage,
             &crate::sessions::SessionIndex::local_hostname(),
             index.as_ref().map(|index| index.0.as_ref()),
             |roots| {
+                if let Some(mut permit) = model_permit {
+                    prune_missing_model_sources(app, storage, roots, &mut permit);
+                }
                 admit_changed_sources(app, watermark, roots);
                 admit_model_recovery_sources(app, storage, roots);
                 inventory = Some(roots.to_vec());

@@ -231,6 +231,7 @@ enum WebCommand {
     },
     GetTokenHistory {
         range: String,
+        grid_end: Option<chrono::DateTime<chrono::Utc>>,
         provider: Option<IntegrationProvider>,
         hostname: Option<String>,
         session_id: Option<String>,
@@ -301,11 +302,14 @@ async fn dispatch(state: &WebServerState, command: WebCommand) -> Result<Value, 
         } => encode(crate::get_skill_breakdown(range, provider, all_time, limit).await),
         WebCommand::GetTokenHistory {
             range,
+            grid_end,
             provider,
             hostname,
             session_id,
             cwd,
-        } => encode(crate::get_token_history(range, provider, hostname, session_id, cwd).await),
+        } => encode(
+            crate::get_token_history(range, provider, hostname, session_id, cwd, grid_end).await,
+        ),
     }
 }
 

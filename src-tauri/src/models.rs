@@ -9,6 +9,8 @@ fn default_provider() -> IntegrationProvider {
 // Payload received from hook scripts via HTTP API
 #[derive(Deserialize, Clone, Debug)]
 pub struct TokenReportPayload {
+    pub event_id: Option<String>,
+    pub observed_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default = "default_provider")]
     pub provider: IntegrationProvider,
     pub session_id: String,
@@ -512,6 +514,9 @@ pub struct CpaPoolAggregate {
 #[derive(Serialize, Clone, Debug, Default)]
 pub struct UsageData {
     pub buckets: Vec<UsageBucket>,
+    /// Event time when displayed Codex buckets come from a transcript instead of a live read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_transcript_measured_at: Option<String>,
     pub provider_errors: Vec<UsageProviderError>,
     pub provider_credits: Vec<ProviderCredits>,
     /// Direct-source resets; CPA accounts carry theirs in `quota.resets`.

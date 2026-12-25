@@ -2774,6 +2774,20 @@ fn load_cached_usage_data(statuses: &[ProviderStatus]) -> UsageData {
     build_usage_data_with_cpa(buckets, errors, Vec::new(), cpa_accounts, cpa_pools)
 }
 
+fn indicator_updated_at(
+    provider: Option<integrations::IntegrationProvider>,
+    usage: &UsageData,
+    snapshot_at: impl FnOnce(integrations::IntegrationProvider) -> Option<DateTime<Utc>>,
+) -> Option<String> {
+    let provider = provider?;
+    if provider == integrations::IntegrationProvider::Codex
+        && let Some(measured_at) = &usage.codex_transcript_measured_at
+    {
+        return Some(measured_at.clone());
+    }
+    snapshot_at(provider).map(|timestamp| timestamp.to_rfc3339())
+}
+
 fn build_indicator_state(
     statuses: &[ProviderStatus],
     usage: &UsageData,
@@ -2781,10 +2795,11 @@ fn build_indicator_state(
     let storage = get_storage()?;
     let configured_provider = run_blocking(move || storage.get_indicator_primary_provider())?;
     let mut state = indicator::resolve_indicator_state(configured_provider, statuses, usage);
-    state.updated_at = state
-        .resolved_primary_provider
-        .and_then(latest_usage_snapshot_at)
-        .map(|timestamp| timestamp.to_rfc3339());
+    state.updated_at = indicator_updated_at(
+        state.resolved_primary_provider,
+        usage,
+        latest_usage_snapshot_at,
+    );
     Ok(state)
 }
 
@@ -2847,6 +2862,7 @@ async fn refresh_usage_cache(
 
         let mut live_buckets = Vec::new();
         let mut display_buckets = Vec::new();
+        let mut codex_transcript_measured_at = None;
         let mut provider_errors = Vec::new();
         let mut provider_credits = Vec::new();
         let mut cpa_snapshots = Vec::new();
@@ -2970,16 +2986,34 @@ async fn refresh_usage_cache(
                 }
                 integrations::IntegrationProvider::Codex => {
                     match fetcher::fetch_codex_usage(pi_oauth_fallback).await {
-                        Ok(mut usage) => {
-                            display_buckets.extend(usage.buckets.clone());
-                            live_buckets.append(&mut usage.buckets);
-                            if let Some(credits) = usage.credits {
+                        Ok(fetcher::CodexUsage::Live {
+                            buckets,
+                            credits,
+                            resets,
+                        }) => {
+                            display_buckets.extend(buckets.iter().cloned());
+                            live_buckets.extend(buckets);
+                            if let Some(credits) = credits {
                                 provider_credits.push(credits);
                             }
-                            if let Some(resets) = usage.resets {
+                            if let Some(resets) = resets {
                                 provider_resets.extend(resets);
                                 live_reset_providers.push(provider);
                             }
+                        }
+                        Ok(fetcher::CodexUsage::Transcript {
+                            measured_at,
+                            buckets,
+                        }) => {
+                            display_buckets.extend(buckets);
+                            let measured_at = measured_at.to_rfc3339();
+                            provider_errors.push(UsageProviderError {
+                                provider,
+                                source: UsageSource::Direct,
+                                kind: ProviderErrorKind::Stale,
+                                message: format!("Transcript measurement from {measured_at}."),
+                            });
+                            codex_transcript_measured_at = Some(measured_at);
                         }
                         Err(message) => {
                             provider_errors.push(UsageProviderError {
@@ -3138,6 +3172,7 @@ async fn refresh_usage_cache(
             cpa_pools,
         );
         usage.provider_resets = provider_resets;
+        usage.codex_transcript_measured_at = codex_transcript_measured_at;
         let usage = store_usage_cache(usage, &status_key, &statuses);
 
         if let Some(app) = app {
@@ -3557,6 +3592,7 @@ async fn get_token_history(
     hostname: Option<String>,
     session_id: Option<String>,
     cwd: Option<String>,
+    grid_end: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Vec<TokenDataPoint>, String> {
     let storage = get_storage()?;
     run_blocking(move || {
@@ -3566,6 +3602,7 @@ async fn get_token_history(
             hostname.as_deref(),
             session_id.as_deref(),
             cwd.as_deref(),
+            grid_end,
         )
     })
 }
@@ -5971,14 +6008,18 @@ fn finish_setup(app: &tauri::AppHandle, storage: &'static Storage) -> tauri::Res
                             &statuses,
                             &usage,
                         );
-                        state.updated_at = state.resolved_primary_provider.and_then(|p| {
-                            tray_storage
-                                .get_latest_usage_snapshot_timestamp(p)
-                                .ok()
-                                .flatten()
-                                .and_then(|ts| parse_timestamp(Some(ts)))
-                                .map(|dt| dt.to_rfc3339())
-                        });
+                        state.updated_at = indicator_updated_at(
+                            state.resolved_primary_provider,
+                            &usage,
+                            |provider| {
+                                parse_timestamp(
+                                    tray_storage
+                                        .get_latest_usage_snapshot_timestamp(provider)
+                                        .ok()
+                                        .flatten(),
+                                )
+                            },
+                        );
                         update_indicator_tray_summary(&tray_handle, &sn, &sr, &sw, &state);
                     });
                 }

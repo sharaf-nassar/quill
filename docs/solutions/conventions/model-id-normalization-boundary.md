@@ -57,15 +57,15 @@ derived column with versioned re-stamping — the migration-29 playbook.
 
 ## Scope of the no-family-parsing rule
 
-`lat.md/features.md:193` bans "model catalog, family parsing, alias,
-friendly name" — that sentence describes the **Models view** only, not the
-repo. Session rails do the opposite by design: `agentModelFamily`
-(`src/utils/format.ts:35`) parses `Opus`/`Sonnet`/`Haiku`/`Fable` and
-`Sol`/`Terra`/`Luna` out of raw ids for the agent rail, shipped by closed
-bead `quill-pe96` and pinned as a contract in
-`lat.md/live-subagent-count-tests.md:61-65`. A reader who applies :193
-globally will either stall on a rail label change or "fix" the rails by
-removing shipped behavior.
+The **Models view** section of `lat.md/features.md` requires raw ids. Session
+rows, agent rails, linked sessions and model legends use the display formatter
+in `src/utils/format.ts` to show family and version, such as `Opus 5.6` or
+`Astra 6.3`. Snapshot dates are not version numbers.
+
+A merged model series inherits the CLI of its first contributor. Selecting a
+family list by that CLI made `gpt-6.3-astra` display differently when Claude
+contributed before Pi. Derive the label from the model id alone. Reverse the
+input order when checking a legend and compare both label and total.
 
 The distinction is what the label is *for*: the Models view attributes
 usage and must not merge distinct identities, so it keys on exact
@@ -74,10 +74,6 @@ recognition, and it keeps the raw id in its tooltip/ARIA — nothing is lost,
 nothing is invented. Same test as the Prevention section below: derived at
 read time from stored evidence, displayed beside the evidence, never
 substituted for it.
-
-Surfaced while triaging `quill-ihbn` (root session rows carry no model
-label; unlanded as of this writing) — its follow-ups `quill-0fhp` and
-`quill-nm0h` extend the same rail vocabulary.
 
 ## Prevention
 

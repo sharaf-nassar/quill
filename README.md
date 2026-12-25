@@ -224,9 +224,9 @@ Pi does not use MCP or external hook commands, and it has no LIMITS row.
 Quill's authenticated local server listens on port `19876` by default
 (configurable with `QUILL_PORT`). Enabled integrations report or expose:
 
-- **Claude Code and Codex** — token, tool, hook, and lifecycle telemetry through
-  managed local scripts; transcripts remain the retained source for search and
-  model analytics
+- **Claude Code and Codex** — retained transcripts supply local search and model
+  usage; managed scripts report hook and lifecycle telemetry and send keyed
+  fallback usage for events the receiver has not imported
 - **Pi**: live lifecycle through the managed extension, with transcript
   indexing for search and model usage including summaries and cache warming
 - **MiniMax** — plan limits only; it has no transcript integration
@@ -415,7 +415,7 @@ from the widget titlebar's settings key or the ⌘M / Ctrl+M accelerator.
 
 ### Token tracking
 
-- Claude Code and Codex hook telemetry uses the authenticated local HTTP server for per-turn input/output/cache token counts
+- Quill reads input, output, and cache counts from retained Claude Code and Codex transcripts. Stop hooks send keyed reports to the authenticated local or configured remote receiver. A successful retained import replaces matching fallback spend; rejected transcripts keep their fallback reports.
 - Pi usage is ingested watcher-side from `AssistantMessage` transcript entries, summaries, and standalone usage records. Copied fork history stays searchable without counting verified inherited work twice.
 - Pi usage retains the recorded upstream provider and model; Quill does not assign Pi costs
 - Feeds the Usage view's provider chart, the readout sparklines, and the In / Out / Cache footer

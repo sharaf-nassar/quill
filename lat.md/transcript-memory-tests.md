@@ -84,7 +84,7 @@ Committed source checkpoints are persisted at their owning batch boundary instea
 
 Checkpoint readers observe complete old or new files, never a truncated rewrite.
 
-`sessions::checkpoint_tests::checkpoint_readers_see_complete_replacements` holds an open reader across a checkpoint replacement. That reader must retain the complete original snapshot while reopening the path yields the new checkpoint. This verifies atomic replacement, not directory durability after power loss.
+`sessions::checkpoint_tests::checkpoint_readers_see_complete_replacements` marks each changed snapshot dirty before saving and holds an open reader across replacement. [[src-tauri/src/sessions.rs#SessionIndex#save_state]] skips clean snapshots and clears the dirty flag only after the staged file replaces the old checkpoint. That reader must retain the complete original snapshot while reopening the path yields the new checkpoint. This verifies atomic replacement, not directory durability after power loss.
 
 ## Legacy Notify Failure Retry
 

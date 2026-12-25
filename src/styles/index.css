@@ -3243,6 +3243,8 @@ html[data-view="migration"] #root {
 
 .wg-row[data-session="true"] .wg-row-main {
   display: grid;
+  height: auto;
+  min-height: 30px;
   grid-template-columns: 6px minmax(0, 1fr) 46px 28px 44px 50px 44px;
   column-gap: 5px;
 }
@@ -3308,8 +3310,22 @@ html[data-view="migration"] #root {
   min-width: 0;
 }
 
-.wg-row-session-identity .wg-row-name-tip {
+.wg-row-session-project {
+  display: inline-flex;
+  align-items: center;
+  gap: inherit;
+  min-width: 0;
+}
+
+.wg-row-session-project .wg-row-name-tip {
   flex: 0 1 auto;
+}
+
+/* Wrap lineage markers before they can squeeze the project name out. */
+.wg-row-session-identity:has(.wg-row-session-parent, .wg-row-linked-summary) {
+  flex-wrap: wrap;
+  align-content: center;
+  row-gap: 0;
 }
 
 .wg-row-session-provider {
@@ -3339,14 +3355,36 @@ html[data-view="migration"] #root {
 
 .wg-row-session-model {
   flex: 0 0 auto;
-  max-width: 70px;
-  overflow: hidden;
+  max-width: min(70px, 100%);
   color: var(--label);
   font-size: 9.5px;
   font-weight: 500;
   line-height: 12px;
+}
+
+.wg-row-session-model > span {
+  display: block;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+@media (width < 420px) {
+  .wg-row-session-identity {
+    flex-wrap: wrap;
+    align-content: center;
+    gap: 0 var(--space-xs);
+  }
+
+  .wg-row-session-project {
+    flex-basis: 100%;
+  }
+}
+
+@media (width < 360px) {
+  .wg-row[data-session="true"] .wg-row-main {
+    column-gap: 2px;
+  }
 }
 
 .wg-row-session-ephemeral {
@@ -3508,7 +3546,8 @@ html[data-view="migration"] #root {
   visibility: visible;
 }
 
-.wg-row-name-tip::after {
+.wg-row-name-tip::after,
+.wg-row-session-model::after {
   left: 0;
   transform: none;
 }

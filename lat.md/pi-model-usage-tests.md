@@ -128,7 +128,7 @@ cp /absolute/path/to/usage.db.schema-45.backup /absolute/path/to/usage.db
 sqlite3 /absolute/path/to/usage.db 'PRAGMA quick_check; SELECT MAX(version) FROM schema_version;'
 ```
 
-Expected output is `ok` and `45`; restarting Quill reapplies migrations 46-54 and retains the verified schema-45 backup.
+Expected output is `ok` and `45`. Restarting Quill reapplies migrations from 46 through the [[src-tauri/src/storage.rs#MAX_SUPPORTED_SCHEMA_VERSION|current schema version]] and retains the verified schema-45 backup.
 
 ## Persisted Source Atomic Replacement
 

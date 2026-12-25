@@ -488,8 +488,13 @@ struct NewSource<'a> {
 }
 
 fn insert_source(path: &Path, source: NewSource<'_>) -> Result<Value, String> {
+    let chunks = chunk_text(source.content, source.content_type);
+    let content_hash = sha256(source.content);
     let mut conn = open_store(path)?;
-    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    // Reserve the writer before looking up the old label. A stale WAL read cannot upgrade.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
     let old: Vec<i64> = {
         let mut stmt = tx
             .prepare("SELECT id FROM sources WHERE label=?1")
@@ -500,7 +505,6 @@ fn insert_source(path: &Path, source: NewSource<'_>) -> Result<Value, String> {
             .map_err(|e| e.to_string())?
     };
     delete_sources(&tx, &old)?;
-    let chunks = chunk_text(source.content, source.content_type);
     let timestamp = now();
     tx.execute(
         "INSERT INTO sources(label,kind,origin,file_path,url,content_hash,content_bytes,
@@ -512,7 +516,7 @@ fn insert_source(path: &Path, source: NewSource<'_>) -> Result<Value, String> {
             source.origin,
             source.file_path,
             source.url,
-            sha256(source.content),
+            content_hash,
             source.content.len() as i64,
             chunks.len() as i64,
             timestamp,
@@ -567,7 +571,7 @@ fn insert_source(path: &Path, source: NewSource<'_>) -> Result<Value, String> {
     Ok(json!({
         "source_id": source_id, "source_ref": format!("source:{source_id}"),
         "label": source.label, "kind": source.kind, "content_bytes": source.content.len(),
-        "chunk_count": chunks.len(), "content_hash": sha256(source.content), "chunks": inventory
+        "chunk_count": chunks.len(), "content_hash": content_hash, "chunks": inventory
     }))
 }
 
@@ -836,7 +840,9 @@ pub(crate) fn stats_store(path: &Path) -> Result<Value, String> {
 
 pub(crate) fn purge_store(path: &Path, source_id: Option<i64>) -> Result<Value, String> {
     let mut conn = open_store(path)?;
-    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
     if let Some(id) = source_id {
         tx.execute("DELETE FROM fetch_cache WHERE source_id=?1", [id])
             .map_err(|error| error.to_string())?;

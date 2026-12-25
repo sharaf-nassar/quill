@@ -6,7 +6,7 @@ Ingestion and retrieval preserve source ownership, last-good evidence, and bound
 
 A retained file owns its search documents independently of another file or remote producer with the same native session identity.
 
-Provider/session identity describes a conversation, not a deletion key. Canonical source identity owns replacement and pruning. Search must be able to recover ownership from committed index data after a missing, corrupt, or lagging checkpoint sidecar.
+Provider/session identity describes a conversation, not a deletion key. Canonical source identity owns replacement and pruning. Retrying a direct message push replaces only its exact message ids under its provider/host/session owner in one Tantivy commit. Search recovers retained ownership from committed index data after a missing, corrupt, or lagging checkpoint sidecar; an unchanged sidecar is not rewritten.
 
 Schema migration preserves remote-only documents. Legacy documents whose owner cannot be proved remain explicitly unattributed rather than granting a filesystem sweep permission to delete them. Migration stages and validates the replacement before retiring the old index, and interrupted directory replacement must recover deterministically.
 
@@ -16,6 +16,8 @@ A completed filesystem inventory proves absence only within the reconciliation l
 
 A live commit after inventory collection must not be deleted because a later sweep allocates a newer generation. Protect the inventory-through-prune decision, not merely the final SQLite transaction. Incomplete discovery never proves absence.
 
+[[src-tauri/src/storage/model_prune.rs#Storage#prune_absent_model_sources|Claude and Codex model pruning]] requires a complete inventory of the same canonical root and a final absence check for each candidate. The initial check skips individual candidates whose absence cannot be proved, including unreadable or redirected paths. If the root resolves elsewhere or any selected path fails final revalidation, the transaction rolls back for the whole root. Pruning removes replayable observations and source-owned token and model totals while preserving hourly history backed by pruned detail, the owners needed to read that history, and explicit deletion suppression. An archived source must reconcile if its file returns, even with the same bytes. Removed ancestry rearms eligible Codex descendants so the next model reconciliation can revisit inherited ownership.
+
 Model jobs complete per source. Recording a diagnostic successfully is not successful ingestion. Permanent, versioned source rejections settle unchanged invalid bytes; transient failures retain recovery obligations independently of source modification time. Healthy siblings do not inherit another source's retry count.
 
 ## Working Context Safety
@@ -23,6 +25,8 @@ Model jobs complete per source. Recording a diagnostic successfully is not succe
 Fetches pin validated public destinations, database mutations roll back atomically, and indexing and execution enforce their limits before allocating or returning large payloads.
 
 Each fetch redirect receives fresh address validation. The connection uses a validated numeric address while HTTP Host and TLS identity remain the original hostname. Ambient proxies cannot replace the validated destination.
+
+Rust context replacement and purge, Pi lifecycle decisions, and transcript and model mutations reserve the SQLite writer before reading state they will change. `BEGIN IMMEDIATE` lets a competing writer wait instead of trying to promote an outdated read snapshot. Context indexing computes chunks and the content hash before taking that reservation.
 
 Python operations sharing one SQLite connection serialize their complete reads and transactions. Replacement failure rolls back the prior deletion and any new chunks or FTS rows. Source purge removes fetch-cache references before foreign-key actions can null them, and source and full-store deletion are atomic in both implementations.
 

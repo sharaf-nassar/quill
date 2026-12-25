@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::Utc;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tauri::Emitter;
 
 use crate::integrations::IntegrationProvider;
@@ -28,9 +29,9 @@ use crate::storage::{
     classify_model_source_change,
 };
 use crate::transcript_identity::{
-    IdentityError, JsonlRecord, ModelSourceFastFingerprint, ModelSourceFingerprint,
-    NativeChainIdentity, SourceRootGraph, model_source_fast_fingerprint, read_stable_transcript,
-    resolve_codex_native_identity,
+    CodexMetadata, IdentityError, ModelSourceFastFingerprint, ModelSourceFingerprint,
+    NativeChainIdentity, SourceRootGraph, codex_metadata, model_source_fast_fingerprint,
+    read_stable_transcript, resolve_codex_metadata,
 };
 
 const MODEL_ID_MAX_SCALARS: usize = 256;
@@ -45,9 +46,18 @@ const RETAINED_SOURCE_COMMIT_BATCH_SIZE: usize = 32;
 /// Emitted after model analytics changes have been committed.
 pub const MODEL_ANALYTICS_UPDATED_EVENT: &str = "model-analytics-updated";
 
+/// Prefix lengths are reusable only for a byte-verified append to this child.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CodexReplay {
+    pub(crate) history_changed: bool,
+    pub(crate) prefixes: Vec<(String, usize)>,
+}
+
 /// Provider-neutral metadata for one locally discovered transcript source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NormalizedSource {
+    pub report_ids: Vec<(i64, String)>,
+    pub codex_replay: CodexReplay,
     pub provider: IntegrationProvider,
     pub source_root_key: String,
     pub source_key: String,
@@ -188,6 +198,40 @@ impl NormalizedObservation {
 
     pub(crate) fn token_evidence(&self) -> TokenEvidence {
         self.token_attribution.evidence()
+    }
+}
+
+pub(crate) enum CodexParentHistory {
+    Retained(Vec<CodexPrefixRow>),
+    Pruned {
+        content_sha256: String,
+        inherited: usize,
+    },
+    Unavailable,
+}
+
+/// A committed Codex observation without the outer timestamp or file ordinal:
+/// Codex rewrites both when persisting inherited history in a new rollout.
+pub(crate) struct CodexPrefixRow {
+    pub(crate) kind: ObservationKind,
+    pub(crate) turn_id: Option<String>,
+    pub(crate) raw_model_id: Option<String>,
+    pub(crate) input_tokens: Option<i64>,
+    pub(crate) output_tokens: Option<i64>,
+    pub(crate) cache_creation_tokens: Option<i64>,
+    pub(crate) cache_read_tokens: Option<i64>,
+}
+
+impl CodexPrefixRow {
+    fn matches(&self, row: &NormalizedObservation) -> bool {
+        self.kind == row.metadata.kind
+            && self.turn_id == row.metadata.turn_id
+            && (self.kind != ObservationKind::Turn || self.turn_id.is_some())
+            && self.raw_model_id.as_deref() == row.raw_model_id()
+            && self.input_tokens == row.input_tokens()
+            && self.output_tokens == row.output_tokens()
+            && self.cache_creation_tokens == row.cache_creation_tokens()
+            && self.cache_read_tokens == row.cache_read_tokens()
     }
 }
 
@@ -776,11 +820,22 @@ pub(crate) struct ProviderNativeSourceMetadata {
     pub agent_nickname: Option<String>,
     pub cwd: Option<PathBuf>,
     pub hostname: Option<String>,
-    pub first_activity_at_ms: i64,
-    pub last_activity_at_ms: i64,
+    pub first_activity_at_ms: Option<i64>,
+    pub last_activity_at_ms: Option<i64>,
 }
 
 impl ProviderNativeSourceMetadata {
+    fn record_activity(&mut self, observed_at_ms: i64) {
+        self.first_activity_at_ms = Some(
+            self.first_activity_at_ms
+                .map_or(observed_at_ms, |first| first.min(observed_at_ms)),
+        );
+        self.last_activity_at_ms = Some(
+            self.last_activity_at_ms
+                .map_or(observed_at_ms, |last| last.max(observed_at_ms)),
+        );
+    }
+
     pub(crate) fn analytics_session_id(&self) -> &str {
         &self.analytics_session_id
     }
@@ -858,6 +913,8 @@ pub(crate) struct ProviderAdapterDiagnostic {
 /// Complete, non-mutating output from one provider transcript adapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProviderAdapterParseResult {
+    // Include folded blocks and inherited records, not just rows left after deduplication.
+    report_ids: Vec<(i64, String)>,
     pub native_identity: ProviderNativeIdentityState,
     pub observations: Vec<NormalizedObservation>,
     pub diagnostics: Vec<ProviderAdapterDiagnostic>,
@@ -950,19 +1007,46 @@ fn apply_carry_forward_attribution(result: &mut ProviderAdapterParseResult) {
     }
 }
 
+// Match the hooks' byte offset and exact record bytes, including CR but not LF.
+fn line_report_id(kind: &str, offset: usize, line: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(format!("{offset}:"));
+    digest.update(line.strip_suffix('\n').unwrap_or(line).as_bytes());
+    format!("{kind}:{}", crate::hex_encode(digest.finalize()))
+}
+
+struct ClaudeAssistantBlock {
+    report_id: Option<String>,
+    request: Option<usize>,
+    message_id: Option<String>,
+    source_ordinal: u64,
+    observed_at_ms: i64,
+    turn_id: Option<String>,
+    cwd: Option<PathBuf>,
+    model: attribution::ModelAttribution,
+    usage: ValidatedTokenDimensions,
+}
+
 /// Parse complete Claude JSONL content without allowing one record to abort later records.
 pub(crate) fn parse_claude_model_usage_jsonl(
     contents: &str,
     context: ClaudeAdapterContext<'_>,
 ) -> ProviderAdapterParseResult {
     let mut result = ProviderAdapterParseResult {
+        report_ids: Vec::new(),
         native_identity: ProviderNativeIdentityState::Absent,
         observations: Vec::new(),
         diagnostics: Vec::new(),
         counts: ProviderAdapterParseCounts::default(),
     };
 
-    for (line_index, line) in contents.lines().enumerate() {
+    let mut requests = HashMap::<String, usize>::new();
+    let mut messages = HashMap::<String, Option<usize>>::new();
+    let mut blocks = Vec::new();
+    let mut offset = 0;
+    for (line_index, line) in contents.split_inclusive('\n').enumerate() {
+        let start = offset;
+        offset += line.len();
         result.counts.lines_seen = result.counts.lines_seen.saturating_add(1);
         let source_ordinal = u64::try_from(line_index).unwrap_or(u64::MAX);
 
@@ -1064,8 +1148,8 @@ pub(crate) fn parse_claude_model_usage_jsonl(
                 agent_nickname: None,
                 cwd: cwd.clone(),
                 hostname: context.hostname.map(str::to_owned),
-                first_activity_at_ms: observed_at_ms,
-                last_activity_at_ms: observed_at_ms,
+                first_activity_at_ms: Some(observed_at_ms),
+                last_activity_at_ms: Some(observed_at_ms),
             },
             source_ordinal,
         ) {
@@ -1127,6 +1211,86 @@ pub(crate) fn parse_claude_model_usage_jsonl(
             cache_creation_tokens,
             cache_read_tokens,
         );
+        let request_id = nonempty_record_string(record.get("requestId"));
+        let message_id = nonempty_record_string(message.get("id"));
+        let report_id = token_dimensions.has_any().then(|| {
+            let identity = request_id
+                .as_ref()
+                .map(|id| ("request", id))
+                .or_else(|| message_id.as_ref().map(|id| ("message", id)))
+                .or_else(|| turn_id.as_ref().map(|id| ("uuid", id)));
+            match identity {
+                Some((kind, id)) => format!(
+                    "{kind}:{}",
+                    crate::transcript_identity::model_source_content_sha256(id.as_bytes())
+                ),
+                None => line_report_id("assistant", start, line),
+            }
+        });
+        let request = request_id.map(|id| *requests.entry(id).or_insert(blocks.len()));
+        if let (Some(request), Some(id)) = (request, &message_id) {
+            // A proxy can reuse a message ID for different requests.
+            let owner = messages.entry(id.clone()).or_insert(Some(request));
+            if *owner != Some(request) {
+                *owner = None;
+            }
+        }
+        blocks.push(ClaudeAssistantBlock {
+            report_id,
+            request,
+            message_id,
+            source_ordinal,
+            observed_at_ms,
+            turn_id,
+            cwd,
+            model: model_attribution,
+            usage: token_dimensions,
+        });
+    }
+
+    // A later block can link two previously separate IDs. Resolve aliases before
+    // folding in source order so each dimension keeps its last valid value.
+    let Some(native) = result.valid_native_source().cloned() else {
+        return result;
+    };
+    let mut turns = HashMap::new();
+    for (position, block) in blocks.into_iter().enumerate() {
+        let owner = match (block.request, block.message_id) {
+            (Some(request), _) => request,
+            (None, Some(id)) => messages
+                .entry(id)
+                .or_insert(Some(position))
+                .unwrap_or(position),
+            (None, None) => position,
+        };
+        let index = *turns.entry(owner).or_insert(result.observations.len());
+        if let Some(id) = block.report_id {
+            let at = result
+                .observations
+                .get(index)
+                .map_or(block.observed_at_ms, |turn| turn.metadata.observed_at_ms);
+            result.report_ids.push((at, id));
+        }
+        let token_dimensions = block.usage;
+        if let Some(turn) = result.observations.get_mut(index) {
+            let previous = turn.token_attribution.dimensions();
+            if let Ok(usage) = attribution::TokenAttribution::direct(ValidatedTokenDimensions {
+                input_tokens: token_dimensions.input_tokens.or(previous.input_tokens),
+                output_tokens: token_dimensions.output_tokens.or(previous.output_tokens),
+                cache_creation_tokens: token_dimensions
+                    .cache_creation_tokens
+                    .or(previous.cache_creation_tokens),
+                cache_read_tokens: token_dimensions
+                    .cache_read_tokens
+                    .or(previous.cache_read_tokens),
+            }) {
+                turn.token_attribution = usage;
+            }
+            if block.model.raw_model_id().is_some() {
+                turn.model_attribution = block.model;
+            }
+            continue;
+        }
         let token_attribution = attribution::TokenAttribution::direct(token_dimensions)
             .unwrap_or_else(|_| attribution::TokenAttribution::unavailable());
 
@@ -1135,25 +1299,25 @@ pub(crate) fn parse_claude_model_usage_jsonl(
             source_key: context.source_key.to_owned(),
             source_record_key: stable_source_record_key(
                 SourceRecordShape::ClaudeAssistant,
-                source_ordinal,
+                block.source_ordinal,
                 0,
             ),
-            source_ordinal,
+            source_ordinal: block.source_ordinal,
             kind: ObservationKind::Turn,
-            source_session_id: source_session_id.clone(),
-            analytics_session_id: source_session_id.clone(),
-            chain_id: chain_id.clone(),
-            parent_chain_id: parent_chain_id.clone(),
-            is_sidechain,
-            agent_id: agent_id.clone(),
-            turn_id,
-            observed_at_ms,
-            cwd: cwd.clone(),
+            source_session_id: native.source_session_id.clone(),
+            analytics_session_id: native.analytics_session_id.clone(),
+            chain_id: native.chain_id.clone(),
+            parent_chain_id: native.parent_chain_id.clone(),
+            is_sidechain: native.is_sidechain,
+            agent_id: native.agent_id.clone(),
+            turn_id: block.turn_id,
+            observed_at_ms: block.observed_at_ms,
+            cwd: block.cwd,
             hostname: context.hostname.map(str::to_owned),
         };
         result.observations.push(NormalizedObservation::new(
             metadata,
-            model_attribution,
+            block.model,
             token_attribution,
         ));
         result.counts.observations_emitted = result.counts.observations_emitted.saturating_add(1);
@@ -1231,12 +1395,9 @@ fn accept_claude_native_source(
         return false;
     }
 
-    native_source.first_activity_at_ms = native_source
-        .first_activity_at_ms
-        .min(record_metadata.first_activity_at_ms);
-    native_source.last_activity_at_ms = native_source
-        .last_activity_at_ms
-        .max(record_metadata.last_activity_at_ms);
+    if let Some(timestamp) = record_metadata.first_activity_at_ms {
+        native_source.record_activity(timestamp);
+    }
     if native_source.cwd.is_none() {
         native_source.cwd = record_metadata.cwd;
     }
@@ -1244,8 +1405,12 @@ fn accept_claude_native_source(
     true
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Default)]
 struct CodexCumulativeBaselines {
+    turn_id: Option<String>,
+    last_usage: Option<ValidatedTokenDimensions>,
+    pending_last_usage: [i64; 4],
+    pending_unsplit_input: i64,
     raw_inclusive_input_tokens: Option<i64>,
     paired_inclusive_input_tokens: Option<i64>,
     inclusive_input_reset_since_anchor: bool,
@@ -1271,6 +1436,7 @@ pub(crate) fn parse_codex_model_usage_jsonl(
     context: CodexAdapterContext<'_>,
 ) -> ProviderAdapterParseResult {
     let mut result = ProviderAdapterParseResult {
+        report_ids: Vec::new(),
         native_identity: ProviderNativeIdentityState::Absent,
         observations: Vec::new(),
         diagnostics: Vec::new(),
@@ -1279,12 +1445,14 @@ pub(crate) fn parse_codex_model_usage_jsonl(
 
     // Decode once, then let the shared native resolver select the child chain
     // before any observation is emitted. Model counters remain adapter-owned.
-    let mut identity_records = Vec::<JsonlRecord>::new();
-    let mut deferred_records = Vec::<(u64, serde_json::Map<String, Value>)>::new();
+    let mut identity_records = Vec::<CodexMetadata>::new();
+    let mut deferred_records = Vec::new();
     let mut metadata_activity = Vec::<i64>::new();
-    let mut first_metadata_session_id: Option<String> = None;
     let mut first_metadata_cwd: Option<PathBuf> = None;
-    for (line_index, line) in contents.lines().enumerate() {
+    let mut offset = 0;
+    for (line_index, line) in contents.split_inclusive('\n').enumerate() {
+        let start = offset;
+        offset += line.len();
         result.counts.lines_seen = result.counts.lines_seen.saturating_add(1);
         let source_ordinal = u64::try_from(line_index).unwrap_or(u64::MAX);
 
@@ -1331,7 +1499,7 @@ pub(crate) fn parse_codex_model_usage_jsonl(
             // Buffer observation records so the second pass can dispatch them
             // without re-parsing; no other record type has second-pass work.
             if matches!(record_type, "turn_context" | "event_msg") {
-                deferred_records.push((source_ordinal, record));
+                deferred_records.push((source_ordinal, record, start, line));
             } else {
                 result.counts.ignored_records = result.counts.ignored_records.saturating_add(1);
             }
@@ -1342,82 +1510,30 @@ pub(crate) fn parse_codex_model_usage_jsonl(
             .counts
             .session_metadata_records_seen
             .saturating_add(1);
-        let Some(payload) = record.get("payload").and_then(Value::as_object) else {
-            result.counts.unsupported_shape_records =
-                result.counts.unsupported_shape_records.saturating_add(1);
-            push_adapter_diagnostic(
-                &mut result,
-                source_ordinal,
-                ModelUsageDiagnosticKind::RecordSkipped,
-            );
-            continue;
-        };
-        let Some(observed_at_ms) = codex_record_timestamp(&record) else {
-            result.counts.invalid_timestamp_records =
-                result.counts.invalid_timestamp_records.saturating_add(1);
-            push_adapter_diagnostic(
-                &mut result,
-                source_ordinal,
-                ModelUsageDiagnosticKind::RecordSkipped,
-            );
-            continue;
-        };
-        let Some(source_session_id) = nonempty_record_string(payload.get("id")) else {
-            result.counts.invalid_identity_records =
-                result.counts.invalid_identity_records.saturating_add(1);
-            push_adapter_diagnostic(
-                &mut result,
-                source_ordinal,
-                ModelUsageDiagnosticKind::RecordSkipped,
-            );
-            continue;
-        };
-        let parent_thread_id =
-            match optional_nonempty_record_string(payload.get("parent_thread_id")) {
-                Ok(parent_thread_id) => parent_thread_id,
-                Err(()) => {
-                    result.counts.invalid_identity_records =
-                        result.counts.invalid_identity_records.saturating_add(1);
-                    push_adapter_diagnostic(
-                        &mut result,
-                        source_ordinal,
-                        ModelUsageDiagnosticKind::RecordSkipped,
-                    );
-                    continue;
-                }
-            };
-        let forked_from_id = match optional_nonempty_record_string(payload.get("forked_from_id")) {
-            Ok(forked_from_id) => forked_from_id,
-            Err(()) => {
-                result.counts.invalid_identity_records =
-                    result.counts.invalid_identity_records.saturating_add(1);
-                push_adapter_diagnostic(
-                    &mut result,
-                    source_ordinal,
-                    ModelUsageDiagnosticKind::RecordSkipped,
-                );
-                continue;
+        let timestamp = codex_record_timestamp(&record);
+        let record = Value::Object(record);
+        let Some(metadata) = codex_metadata(&record) else {
+            if record.get("payload").is_some_and(Value::is_object) {
+                record_codex_invalid_identity(&mut result, source_ordinal);
+            } else {
+                record_codex_unsupported_shape(&mut result, source_ordinal);
             }
+            continue;
         };
-        let _parent_chain_id = parent_thread_id.or(forked_from_id);
-        identity_records.push(JsonlRecord {
-            ordinal: source_ordinal,
-            value: Value::Object(record.clone()),
-        });
-        let cwd = nonempty_record_string(payload.get("cwd")).map(PathBuf::from);
-        let is_child_metadata = first_metadata_session_id
-            .as_ref()
-            .is_none_or(|first_id| first_id == &source_session_id);
-        if first_metadata_session_id.is_none() {
-            first_metadata_session_id = Some(source_session_id);
+        // Metadata identifies the rollout even when its activity time is unusable.
+        let is_child_metadata = identity_records
+            .first()
+            .is_none_or(|child| child.source_session_id == metadata.source_session_id);
+        if timestamp.is_none() {
+            record_codex_invalid_timestamp(&mut result, source_ordinal);
+        } else if is_child_metadata {
+            metadata_activity.extend(timestamp);
         }
-        if is_child_metadata {
-            metadata_activity.push(observed_at_ms);
-        }
+        let cwd = &metadata.cwd;
         if is_child_metadata
             && first_metadata_cwd.is_some()
             && cwd.is_some()
-            && first_metadata_cwd != cwd
+            && &first_metadata_cwd != cwd
         {
             result.counts.contextual_metadata_conflict_records = result
                 .counts
@@ -1429,14 +1545,15 @@ pub(crate) fn parse_codex_model_usage_jsonl(
                 ModelUsageDiagnosticKind::ContextualMetadataConflict,
             );
         } else if is_child_metadata && first_metadata_cwd.is_none() {
-            first_metadata_cwd = cwd;
+            first_metadata_cwd.clone_from(cwd);
         }
+        identity_records.push(metadata);
     }
 
-    result.native_identity = match resolve_codex_native_identity(&identity_records) {
+    result.native_identity = match resolve_codex_metadata(identity_records) {
         Ok(native) => {
-            let first_activity_at_ms = metadata_activity.iter().copied().min().unwrap_or(0);
-            let last_activity_at_ms = metadata_activity.iter().copied().max().unwrap_or(0);
+            let first_activity_at_ms = metadata_activity.iter().copied().min();
+            let last_activity_at_ms = metadata_activity.iter().copied().max();
             ProviderNativeIdentityState::Valid(Box::new(ProviderNativeSourceMetadata {
                 provider: native.provider,
                 source_key: context.source_key.to_owned(),
@@ -1479,18 +1596,29 @@ pub(crate) fn parse_codex_model_usage_jsonl(
     // line is deserialized only once. First-pass syntax and shape failures were
     // already counted and never entered the buffer.
     let mut baselines = CodexCumulativeBaselines::default();
-    for (source_ordinal, record) in &deferred_records {
+    for (source_ordinal, record, start, line) in &deferred_records {
         match record.get("type").and_then(Value::as_str) {
-            Some("turn_context") => {
-                parse_codex_turn_context(record, *source_ordinal, context, &mut result)
-            }
-            Some("event_msg") => parse_codex_event_message(
+            Some("turn_context") => parse_codex_turn_context(
                 record,
                 *source_ordinal,
                 context,
                 &mut baselines,
                 &mut result,
             ),
+            Some("event_msg") => {
+                let Some(at) = parse_codex_event_message(
+                    record,
+                    *source_ordinal,
+                    context,
+                    &mut baselines,
+                    &mut result,
+                ) else {
+                    continue;
+                };
+                result
+                    .report_ids
+                    .push((at, line_report_id("rollout", *start, line)));
+            }
             _ => {}
         }
     }
@@ -1503,6 +1631,7 @@ fn parse_codex_turn_context(
     record: &serde_json::Map<String, Value>,
     source_ordinal: u64,
     context: CodexAdapterContext<'_>,
+    baselines: &mut CodexCumulativeBaselines,
     result: &mut ProviderAdapterParseResult,
 ) {
     result.counts.turn_context_records_seen =
@@ -1544,6 +1673,10 @@ fn parse_codex_turn_context(
         nonempty_record_string(payload.get("turn_id")),
         observed_at_ms,
     );
+    if metadata.turn_id.is_none() || baselines.turn_id != metadata.turn_id {
+        baselines.turn_id.clone_from(&metadata.turn_id);
+        baselines.last_usage = None;
+    }
     result.observations.push(NormalizedObservation::new(
         metadata,
         model_attribution,
@@ -1552,26 +1685,28 @@ fn parse_codex_turn_context(
     result.counts.observations_emitted = result.counts.observations_emitted.saturating_add(1);
 }
 
+/// Covered reports include repeated snapshots and fully credited deltas even
+/// when they add no new observation.
 fn parse_codex_event_message(
     record: &serde_json::Map<String, Value>,
     source_ordinal: u64,
     context: CodexAdapterContext<'_>,
     baselines: &mut CodexCumulativeBaselines,
     result: &mut ProviderAdapterParseResult,
-) {
+) -> Option<i64> {
     let Some(payload) = record.get("payload").and_then(Value::as_object) else {
         record_codex_unsupported_shape(result, source_ordinal);
-        return;
+        return None;
     };
     match payload.get("type") {
         Some(Value::String(event_type)) if event_type == "token_count" => {}
         Some(Value::String(_)) => {
             result.counts.ignored_records = result.counts.ignored_records.saturating_add(1);
-            return;
+            return None;
         }
         _ => {
             record_codex_unsupported_shape(result, source_ordinal);
-            return;
+            return None;
         }
     }
     result.counts.token_count_records_seen =
@@ -1579,38 +1714,162 @@ fn parse_codex_event_message(
 
     let Some(observed_at_ms) = codex_record_timestamp(record) else {
         record_codex_invalid_timestamp(result, source_ordinal);
-        return;
+        return None;
     };
     let Some(native_source) = result.valid_native_source().cloned() else {
         record_codex_invalid_identity(result, source_ordinal);
-        return;
+        return None;
     };
     let Some(info) = payload.get("info").and_then(Value::as_object) else {
         record_codex_unsupported_shape(result, source_ordinal);
-        return;
+        return None;
     };
-    let total_usage = match info.get("total_token_usage") {
-        Some(Value::Object(total_usage)) => total_usage,
-        None | Some(Value::Null) if info.get("last_token_usage").is_some_and(Value::is_object) => {
+    if let Some(turn_id) = nonempty_record_string(payload.get("turn_id"))
+        && baselines.turn_id.as_ref() != Some(&turn_id)
+    {
+        baselines.turn_id = Some(turn_id);
+        baselines.last_usage = None;
+    }
+    let last = info.get("last_token_usage").and_then(Value::as_object);
+    let (mut deltas, direct) = match info.get("total_token_usage") {
+        Some(Value::Object(total)) => {
+            update_codex_activity_bounds(result, observed_at_ms);
+            if let Some(usage) = last.and_then(codex_last_usage) {
+                baselines.last_usage = Some(usage);
+            }
+            (
+                codex_cumulative_deltas(total, baselines, result, source_ordinal),
+                false,
+            )
+        }
+        None | Some(Value::Null) if last.is_some() => {
+            update_codex_activity_bounds(result, observed_at_ms);
             result.counts.last_token_usage_only_records = result
                 .counts
                 .last_token_usage_only_records
                 .saturating_add(1);
-            push_adapter_diagnostic(
-                result,
-                source_ordinal,
-                ModelUsageDiagnosticKind::LastTokenUsageUnavailable,
-            );
-            update_codex_activity_bounds(result, observed_at_ms);
-            return;
+            let Some(usage) = last.and_then(codex_last_usage) else {
+                push_adapter_diagnostic(
+                    result,
+                    source_ordinal,
+                    ModelUsageDiagnosticKind::LastTokenUsageUnavailable,
+                );
+                return None;
+            };
+            // Quota updates can repeat the same response snapshot within a turn.
+            if baselines.last_usage.replace(usage) == Some(usage) {
+                return Some(observed_at_ms);
+            }
+            (usage, true)
         }
         _ => {
             record_codex_unsupported_shape(result, source_ordinal);
-            return;
+            return None;
         }
     };
-    update_codex_activity_bounds(result, observed_at_ms);
 
+    // Keep real counters as the only reset baselines. A later total covers
+    // direct usage already emitted, possibly one dimension at a time.
+    let [input, output, creation, cache] = &mut baselines.pending_last_usage;
+    let input = if direct && deltas.cache_read_tokens.is_none() {
+        &mut baselines.pending_unsplit_input
+    } else {
+        input
+    };
+    for (pending, value) in [
+        (input, &mut deltas.input_tokens),
+        (output, &mut deltas.output_tokens),
+        (creation, &mut deltas.cache_creation_tokens),
+        (cache, &mut deltas.cache_read_tokens),
+    ] {
+        if let Some(value) = value {
+            if direct {
+                *pending += *value;
+            } else {
+                deduct_codex_credit(value, pending);
+            }
+        }
+    }
+    // A direct input with no cache breakdown already covers both parts. Spend
+    // that credit only after the exact uncached and cache credits above.
+    if !direct {
+        for value in [&mut deltas.input_tokens, &mut deltas.cache_read_tokens]
+            .into_iter()
+            .flatten()
+        {
+            deduct_codex_credit(value, &mut baselines.pending_unsplit_input);
+        }
+    }
+    if ![
+        deltas.input_tokens(),
+        deltas.output_tokens(),
+        deltas.cache_creation_tokens(),
+        deltas.cache_read_tokens(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| value > 0)
+    {
+        return deltas.has_any().then_some(observed_at_ms);
+    }
+    let attribution = if direct {
+        attribution::TokenAttribution::direct(deltas)
+    } else {
+        attribution::TokenAttribution::cumulative_delta(deltas)
+    };
+    let Ok(token_attribution) = attribution else {
+        record_codex_unsupported_shape(result, source_ordinal);
+        return None;
+    };
+
+    let metadata = codex_observation_metadata(
+        context,
+        &native_source,
+        SourceRecordShape::CodexTokenCount,
+        ObservationKind::Token,
+        source_ordinal,
+        None,
+        observed_at_ms,
+    );
+    result.observations.push(NormalizedObservation::new(
+        metadata,
+        attribution::ModelAttribution::missing(),
+        token_attribution,
+    ));
+    result.counts.observations_emitted = result.counts.observations_emitted.saturating_add(1);
+    Some(observed_at_ms)
+}
+
+fn deduct_codex_credit(value: &mut i64, pending: &mut i64) {
+    let covered = (*value).min(*pending);
+    *value -= covered;
+    *pending -= covered;
+}
+
+fn codex_last_usage(usage: &serde_json::Map<String, Value>) -> Option<ValidatedTokenDimensions> {
+    let fields = [
+        usage.get("input_tokens"),
+        usage.get("output_tokens"),
+        usage.get("cache_creation_tokens"),
+        usage.get("cached_input_tokens"),
+    ];
+    if invalid_token_dimension_count(fields) != 0 {
+        return None;
+    }
+    let [input, output, creation, cached] = fields;
+    let mut usage = validate_token_dimensions(input, output, creation, cached);
+    if let Some(input) = &mut usage.input_tokens {
+        *input -= usage.cache_read_tokens.unwrap_or_default();
+    }
+    (usage.has_any() && usage.values_are_valid()).then_some(usage)
+}
+
+fn codex_cumulative_deltas(
+    total_usage: &serde_json::Map<String, Value>,
+    baselines: &mut CodexCumulativeBaselines,
+    result: &mut ProviderAdapterParseResult,
+    source_ordinal: u64,
+) -> ValidatedTokenDimensions {
     let total_input_tokens_value = total_usage.get("input_tokens");
     let output_tokens_value = total_usage.get("output_tokens");
     let cache_creation_tokens_value = total_usage.get("cache_creation_tokens");
@@ -1650,13 +1909,17 @@ fn parse_codex_event_message(
         validate_token_dimension(cache_creation_tokens_value),
         &mut baselines.cache_creation_tokens,
     );
-    for reset in [
+    if input_cache_deltas.inclusive_input_reset || input_cache_deltas.cache_read_reset {
+        baselines.pending_unsplit_input = 0;
+    }
+    for (pending, reset) in baselines.pending_last_usage.iter_mut().zip([
         input_cache_deltas.inclusive_input_reset,
         output_reset,
         cache_creation_reset,
         input_cache_deltas.cache_read_reset,
-    ] {
+    ]) {
         if reset {
+            *pending = 0;
             result.counts.cumulative_reset_dimensions =
                 result.counts.cumulative_reset_dimensions.saturating_add(1);
             push_adapter_diagnostic(
@@ -1667,44 +1930,12 @@ fn parse_codex_event_message(
         }
     }
 
-    let deltas = ValidatedTokenDimensions {
+    ValidatedTokenDimensions {
         input_tokens: input_cache_deltas.input_tokens,
         output_tokens,
         cache_creation_tokens,
         cache_read_tokens: input_cache_deltas.cache_read_tokens,
-    };
-    if ![
-        deltas.input_tokens(),
-        deltas.output_tokens(),
-        deltas.cache_creation_tokens(),
-        deltas.cache_read_tokens(),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|value| value > 0)
-    {
-        return;
     }
-    let Ok(token_attribution) = attribution::TokenAttribution::cumulative_delta(deltas) else {
-        record_codex_unsupported_shape(result, source_ordinal);
-        return;
-    };
-
-    let metadata = codex_observation_metadata(
-        context,
-        &native_source,
-        SourceRecordShape::CodexTokenCount,
-        ObservationKind::Token,
-        source_ordinal,
-        None,
-        observed_at_ms,
-    );
-    result.observations.push(NormalizedObservation::new(
-        metadata,
-        attribution::ModelAttribution::missing(),
-        token_attribution,
-    ));
-    result.counts.observations_emitted = result.counts.observations_emitted.saturating_add(1);
 }
 
 fn codex_observation_metadata(
@@ -1906,18 +2137,9 @@ fn codex_record_timestamp(record: &serde_json::Map<String, Value>) -> Option<i64
         .filter(|timestamp| *timestamp >= 0)
 }
 
-fn optional_nonempty_record_string(value: Option<&Value>) -> Result<Option<String>, ()> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value.to_owned())),
-        Some(_) => Err(()),
-    }
-}
-
 fn update_codex_activity_bounds(result: &mut ProviderAdapterParseResult, observed_at_ms: i64) {
     if let Some(native_source) = result.valid_native_source_mut() {
-        native_source.first_activity_at_ms = native_source.first_activity_at_ms.min(observed_at_ms);
-        native_source.last_activity_at_ms = native_source.last_activity_at_ms.max(observed_at_ms);
+        native_source.record_activity(observed_at_ms);
     }
 }
 
@@ -2098,9 +2320,25 @@ struct StagedModelSource {
     parsed: Option<ProviderAdapterParseResult>,
     diagnostic: Option<ModelUsageDiagnostic>,
     rejection: Option<crate::transcript_identity::SourceRejection>,
+    codex_history_changed: bool,
+    codex_ancestors: Vec<CodexOwner>,
+}
+
+#[derive(Clone)]
+struct CodexOwner {
+    source_key: String,
+    path: PathBuf,
+    fast: Option<ModelSourceFastFingerprint>,
 }
 
 impl StagedModelSource {
+    fn refreshes_codex_forks(&self) -> bool {
+        self.codex_history_changed
+            || self.existing.as_ref().is_some_and(|old| {
+                old.provider == IntegrationProvider::Codex && old.last_good.observation_count == 0
+            })
+    }
+
     fn native_graph_metadata(&self) -> Option<NativeChainIdentity> {
         if self.action == StagedSourceAction::Replace {
             return self
@@ -2160,6 +2398,8 @@ impl ProviderSourceKey {
 /// Unforgeable proof captured only from a complete root in a prepared inventory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CompletedModelSourceRoot {
+    resolved_root_path: PathBuf,
+    canonical_root_path: Option<PathBuf>,
     provider: IntegrationProvider,
     source_root_key: String,
     generation: i64,
@@ -2180,6 +2420,8 @@ impl CompletedModelSourceRoot {
             return Err("Completed model source generation cannot be negative".to_string());
         }
         Ok(Self {
+            resolved_root_path: root.resolved_root_path.clone(),
+            canonical_root_path: root.canonical_root_path.clone(),
             provider: root.provider,
             source_root_key: root.source_root_key.to_owned(),
             generation,
@@ -2188,6 +2430,14 @@ impl CompletedModelSourceRoot {
 
     pub(crate) const fn provider(&self) -> IntegrationProvider {
         self.provider
+    }
+
+    pub(crate) fn resolved_root_path(&self) -> &std::path::Path {
+        &self.resolved_root_path
+    }
+
+    pub(crate) fn canonical_root_path(&self) -> Option<&std::path::Path> {
+        self.canonical_root_path.as_deref()
     }
 
     pub(crate) fn source_root_key(&self) -> &str {
@@ -2210,6 +2460,14 @@ fn native_graph_metadata(native: &ProviderNativeSourceMetadata) -> NativeChainId
         agent_nickname: native.agent_nickname.clone(),
         cwd: native.cwd.clone(),
     }
+}
+
+// Archived rows keep historical rollups visible but no longer own a live chain.
+fn archived_codex_source(stored: &StoredModelSource) -> bool {
+    stored.provider == IntegrationProvider::Codex
+        && stored.processing_status == SourceProcessingStatus::Stale
+        && stored.last_error.as_ref().map(ModelUsageDiagnostic::as_str)
+            == Some(crate::storage::ARCHIVED_SOURCE)
 }
 
 fn stored_graph_metadata(stored: &StoredModelSource) -> Option<NativeChainIdentity> {
@@ -2287,6 +2545,9 @@ pub(crate) fn prepare_model_source_reconciliation(
         }
         let persisted = storage.list_model_sources_for_root(root.provider, root.source_root_key)?;
         for source in persisted {
+            if archived_codex_source(&source) {
+                continue;
+            }
             persisted_by_key.insert(
                 ProviderSourceKey::new(source.provider, &source.source_key),
                 source,
@@ -2323,6 +2584,13 @@ pub(crate) fn prepare_model_source_reconciliation(
         staged.push(stage_model_source(discovered, existing, &hostname));
     }
 
+    refresh_codex_descendants(
+        &mut staged,
+        &persisted_by_key,
+        &mut discovered_keys,
+        Some(&completed_root_proofs),
+        &hostname,
+    );
     stabilize_root_graph(
         &mut staged,
         &persisted_by_key,
@@ -2330,6 +2598,7 @@ pub(crate) fn prepare_model_source_reconciliation(
         &retain_missing_persisted,
         &hostname,
     );
+    plan_codex_ancestors(&mut staged, std::iter::empty());
 
     let total_sources = staged.len();
     Ok(PreparedModelSourceReconciliation {
@@ -2347,10 +2616,8 @@ pub(crate) fn prepare_model_source_reconciliation(
 /// chain resolution stays correct: the root's persisted source metadata is
 /// loaded once from storage (a single query, no filesystem work) and feeds the
 /// graph alongside the freshly parsed changed sources. Only descendants whose
-/// resolved analytics root actually moves because of a changed ancestor are
-/// re-read and re-parsed, preserving the forced-fan-out invariant without paying
-/// O(history) syscalls per live edit. The live path never prunes, so it captures
-/// no completed-root proofs.
+/// resolved root or Codex prefix ownership can change are re-parsed. The live
+/// path never prunes, so it captures no completed-root proofs.
 pub(crate) fn prepare_scoped_model_source_reconciliation(
     storage: &Storage,
     queued: &[DiscoveredRetainedJsonlSource],
@@ -2374,6 +2641,9 @@ pub(crate) fn prepare_scoped_model_source_reconciliation(
         let persisted =
             storage.list_model_sources_for_root(source.provider, source.source_root_key)?;
         for stored in persisted {
+            if archived_codex_source(&stored) {
+                continue;
+            }
             persisted_by_key.insert(
                 ProviderSourceKey::new(stored.provider, &stored.source_key),
                 stored,
@@ -2394,7 +2664,20 @@ pub(crate) fn prepare_scoped_model_source_reconciliation(
         staged.push(stage_model_source(source.clone(), existing, &hostname));
     }
 
+    refresh_codex_descendants(
+        &mut staged,
+        &persisted_by_key,
+        &mut staged_keys,
+        None,
+        &hostname,
+    );
     stabilize_scoped_root_graph(&mut staged, &persisted_by_key, &mut staged_keys, &hostname);
+    plan_codex_ancestors(
+        &mut staged,
+        persisted_by_key
+            .iter()
+            .filter_map(|(key, stored)| (!staged_keys.contains(key)).then_some(stored)),
+    );
 
     let total_sources = staged.len();
     Ok(PreparedModelSourceReconciliation {
@@ -2403,6 +2686,324 @@ pub(crate) fn prepare_scoped_model_source_reconciliation(
         pending_sources: staged.into(),
         completed_root_proofs: HashMap::new(),
     })
+}
+
+/// Ownership can move even when the analytics root stays the same. In
+/// particular, an orphan keeps its full history until its parent is discovered.
+fn refresh_codex_descendants(
+    staged: &mut Vec<StagedModelSource>,
+    persisted: &HashMap<ProviderSourceKey, StoredModelSource>,
+    staged_keys: &mut HashSet<ProviderSourceKey>,
+    completed: Option<&HashMap<ProviderRootKey, CompletedModelSourceRoot>>,
+    hostname: &str,
+) {
+    let mut changed = HashSet::new();
+    for source in staged.iter() {
+        if source.action == StagedSourceAction::Replace && source.refreshes_codex_forks() {
+            changed.extend(
+                source
+                    .existing
+                    .as_ref()
+                    .and_then(|old| old.last_good.chain_id.clone()),
+            );
+            changed.extend(source.native_graph_metadata().map(|native| native.chain_id));
+        }
+    }
+    if let Some(roots) = completed {
+        for (key, stored) in persisted {
+            if stored.provider == IntegrationProvider::Codex
+                && stored.processing_status == SourceProcessingStatus::Ok
+                && !staged_keys.contains(key)
+                && roots.contains_key(&ProviderRootKey::new(
+                    stored.provider,
+                    &stored.source_root_key,
+                ))
+            {
+                changed.extend(stored.last_good.chain_id.clone());
+            }
+        }
+    }
+    if changed.is_empty() {
+        return;
+    }
+
+    let mut children = HashMap::<&str, Vec<&str>>::new();
+    for stored in persisted
+        .values()
+        .filter(|s| s.provider == IntegrationProvider::Codex)
+    {
+        if let (Some(parent), Some(child)) = (
+            &stored.last_good.parent_chain_id,
+            &stored.last_good.chain_id,
+        ) {
+            children.entry(parent).or_default().push(child);
+        }
+    }
+    let mut pending: Vec<_> = changed.iter().cloned().collect();
+    while let Some(chain) = pending.pop() {
+        for child in children.remove(chain.as_str()).unwrap_or_default() {
+            if changed.insert(child.to_owned()) {
+                pending.push(child.to_owned());
+            }
+        }
+    }
+    let affected = |stored: &StoredModelSource| {
+        stored.provider == IntegrationProvider::Codex
+            && stored.suppressed_sha256.is_none()
+            && stored
+                .last_good
+                .parent_chain_id
+                .as_ref()
+                .is_some_and(|parent| changed.contains(parent))
+    };
+    for source in staged.iter_mut() {
+        if source.can_force_root_replacement() && source.existing.as_ref().is_some_and(affected) {
+            force_parse_model_source(source, hostname);
+        }
+    }
+    if completed.is_none() {
+        for (key, stored) in persisted {
+            if !staged_keys.contains(key)
+                && affected(stored)
+                && let Some(source) = stage_forced_descendant(Some(stored.clone()), hostname)
+            {
+                staged_keys.insert(key.clone());
+                staged.push(source);
+            }
+        }
+    }
+}
+
+/// Resolve only unique active owners and commit them before any dependent fork.
+/// No transcript or observation payload survives in the inventory plan.
+fn plan_codex_ancestors<'a>(
+    staged: &mut [StagedModelSource],
+    siblings: impl Iterator<Item = &'a StoredModelSource>,
+) {
+    if !staged.iter().any(|source| {
+        source.discovered.provider == IntegrationProvider::Codex
+            && source
+                .parsed
+                .as_ref()
+                .and_then(ProviderAdapterParseResult::valid_native_source)
+                .is_some_and(|native| native.parent_chain_id.is_some())
+    }) {
+        return;
+    }
+    let mut owners = HashMap::new();
+    let mut register = |chain: String, parent: Option<String>, owner: CodexOwner| {
+        owners
+            .entry(chain)
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some((parent, owner)));
+    };
+    let failed = staged
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.action,
+                StagedSourceAction::Fail | StagedSourceAction::RejectedUnchanged
+            )
+        })
+        .filter_map(|s| s.existing.as_ref());
+    for (stored, failed_attempt) in siblings
+        .map(|s| (s, false))
+        .chain(failed.map(|s| (s, true)))
+    {
+        if stored.provider == IntegrationProvider::Codex
+            && matches!(
+                stored.processing_status,
+                SourceProcessingStatus::Ok | SourceProcessingStatus::Stale
+            )
+            && stored.last_good.last_success_at_ms.is_some()
+            && stored.suppressed_sha256.is_none()
+            && let Some(chain) = &stored.last_good.chain_id
+        {
+            register(
+                chain.clone(),
+                stored.last_good.parent_chain_id.clone(),
+                CodexOwner {
+                    source_key: stored.source_key.clone(),
+                    path: stored.source_path.clone(),
+                    fast: if failed_attempt
+                        || stored.processing_status == SourceProcessingStatus::Stale
+                    {
+                        None
+                    } else {
+                        stored.fast_fingerprint
+                    },
+                },
+            );
+        }
+    }
+    for source in staged.iter() {
+        if source.discovered.provider == IntegrationProvider::Codex
+            && (source.action == StagedSourceAction::Replace || source.can_force_root_replacement())
+            && let (Some(native), Some(fast)) = (source.native_graph_metadata(), source.fast)
+        {
+            register(
+                native.chain_id,
+                native.parent_chain_id,
+                CodexOwner {
+                    source_key: source.discovered.source_key.clone(),
+                    path: source.discovered.canonical_path.clone(),
+                    fast: Some(fast),
+                },
+            );
+        }
+    }
+    for source in staged.iter_mut() {
+        if source.discovered.provider != IntegrationProvider::Codex
+            || source.action != StagedSourceAction::Replace
+        {
+            continue;
+        }
+        let mut parent = source
+            .native_graph_metadata()
+            .and_then(|native| native.parent_chain_id);
+        while let Some(Some((next, owner))) = parent.as_ref().and_then(|id| owners.get(id)) {
+            if source.codex_ancestors.len() >= owners.len() {
+                source.codex_ancestors.clear();
+                break;
+            }
+            source.codex_ancestors.push(owner.clone());
+            parent.clone_from(next);
+        }
+    }
+    staged.sort_by_key(|source| source.codex_ancestors.len());
+}
+
+/// A retained suffix is not a prefix. Replay only the committed parent bytes,
+/// one owner at a time, and omit history already owned by earlier ancestors.
+fn replay_codex_parent_prefix(
+    owner: &CodexOwner,
+    content_sha256: &str,
+    inherited: usize,
+    limit: usize,
+) -> Result<Vec<CodexPrefixRow>, String> {
+    let canonical = std::fs::canonicalize(&owner.path)
+        .map_err(|error| format!("Resolve Codex parent: {error}"))?;
+    if canonical != owner.path {
+        return Err("Codex parent path changed between inventory and commit".into());
+    }
+    let (contents, fast) = read_stable_transcript(&canonical)
+        .map_err(|error| format!("Read Codex parent history: {error}"))?;
+    if Some(fast) != owner.fast
+        || crate::transcript_identity::model_source_content_sha256(&contents) != content_sha256
+    {
+        return Err("Codex parent differs from its committed history".into());
+    }
+    let source_key = owner.source_key.clone();
+    crate::transcript_work::decode(move || {
+        let contents = std::str::from_utf8(&contents).map_err(|error| error.to_string())?;
+        let parent = parse_codex_model_usage_jsonl(
+            contents,
+            CodexAdapterContext {
+                source_key: &source_key,
+                layout_hint: &RetainedJsonlSourceLayoutHint::CodexTranscript,
+                hostname: None,
+            },
+        );
+        if parent.valid_native_source().is_none() || inherited > parent.observations.len() {
+            return Err("Codex parent no longer matches its committed ownership".into());
+        }
+        Ok(parent
+            .observations
+            .into_iter()
+            .skip(inherited)
+            .take(limit)
+            .map(|row| CodexPrefixRow {
+                kind: row.metadata.kind,
+                raw_model_id: row.raw_model_id().map(str::to_owned),
+                input_tokens: row.input_tokens(),
+                output_tokens: row.output_tokens(),
+                cache_creation_tokens: row.cache_creation_tokens(),
+                cache_read_tokens: row.cache_read_tokens(),
+                turn_id: row.metadata.turn_id,
+            })
+            .collect())
+    })
+}
+
+fn remove_codex_fork_prefix(
+    storage: &Storage,
+    staged: &StagedModelSource,
+    parsed: &mut ProviderAdapterParseResult,
+) -> Result<Vec<(String, usize)>, String> {
+    let ancestors = staged.codex_ancestors.as_slice();
+    let mut prefixes = Vec::new();
+    // An absent parent cannot vouch for any inherited observations. Retry on
+    // revision drift rather than permanently recording a duplicate prefix.
+    let mut current = ancestors;
+    for (index, owner) in ancestors.iter().enumerate() {
+        // A failed parse still contributes its last committed generation.
+        let Some(fast) = owner.fast else { continue };
+        let metadata = match std::fs::metadata(&owner.path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                current = &ancestors[..index];
+                break;
+            }
+            Err(error) => return Err(format!("Read Codex parent metadata: {error}")),
+        };
+        if model_source_fast_fingerprint(&metadata).map_err(|error| error.to_string())? != fast {
+            return Err("Codex parent changed between inventory and commit".into());
+        }
+    }
+    let mut copied = 0;
+    for owner in current.iter().rev() {
+        let child = &parsed.observations[copied..];
+        if child.is_empty() {
+            break;
+        }
+        let parent = match storage.codex_model_prefix(&owner.source_key, child.len())? {
+            CodexParentHistory::Unavailable => continue,
+            CodexParentHistory::Retained(rows) => rows,
+            CodexParentHistory::Pruned {
+                content_sha256,
+                inherited,
+            } => {
+                // A proof may end halfway through a copied turn. Extend it
+                // whenever more child rows and verifiable parent bytes exist.
+                if !staged.codex_history_changed
+                    && let Some(count) = storage.verified_codex_prefix(
+                        &staged.discovered.source_key,
+                        &owner.source_key,
+                        copied,
+                    )?
+                    && count <= child.len()
+                    && (count == child.len() || owner.fast.is_none())
+                {
+                    prefixes.push((owner.source_key.clone(), count));
+                    copied += count;
+                    continue;
+                }
+                if owner.fast.is_none() {
+                    continue;
+                }
+                replay_codex_parent_prefix(owner, &content_sha256, inherited, child.len())?
+            }
+        };
+        // Equal token amounts (or model names) alone are never ownership proof.
+        // Compare from the first row, never search past a mismatch for a later hit.
+        let matched = parent
+            .iter()
+            .zip(child)
+            .take_while(|(prior, row)| prior.matches(row))
+            .count();
+        if parent[..matched]
+            .iter()
+            .any(|row| row.kind == ObservationKind::Turn)
+        {
+            copied += matched;
+            prefixes.push((owner.source_key.clone(), matched));
+        }
+    }
+    // The copied cumulative totals must seed the first child delta, even though
+    // their observations belong to the ancestor's retained source.
+    parsed.observations.drain(..copied);
+    parsed.counts.observations_emitted = parsed.observations.len() as u64;
+    Ok(prefixes)
 }
 
 /// Whether a reconciliation commit belongs to a run that will later prune.
@@ -2932,6 +3533,8 @@ fn stage_model_source(
         parsed: None,
         diagnostic: None,
         rejection: None,
+        codex_history_changed: false,
+        codex_ancestors: Vec::new(),
     };
 
     let fast = match source_fast_fingerprint(&staged.discovered) {
@@ -2995,6 +3598,23 @@ fn stage_source_content(staged: &mut StagedModelSource, hostname: &str) {
     crate::transcript_work::with_source(|| stage_source_content_inner(staged, hostname));
 }
 
+/// A larger rollout can be a rewrite. Only a complete, byte-identical old
+/// prefix proves that existing forks need no fan-out for an ordinary append.
+fn codex_appended(old: &StoredModelSource, contents: &[u8]) -> bool {
+    let (Some(fast), Some(hash)) = (old.fast_fingerprint, &old.content_sha256) else {
+        return false;
+    };
+    let Ok(size) = usize::try_from(fast.size_bytes()) else {
+        return false;
+    };
+    old.last_good.last_success_at_ms.is_some()
+        && old.suppressed_sha256.is_none()
+        && contents.get(..size).is_some_and(|prefix| {
+            prefix.ends_with(b"\n")
+                && crate::transcript_identity::model_source_content_sha256(prefix) == *hash
+        })
+}
+
 fn stage_source_content_inner(staged: &mut StagedModelSource, hostname: &str) {
     let Some(expected_fast) = staged.fast else {
         staged.fail(ModelUsageDiagnostic::new(
@@ -3043,6 +3663,11 @@ fn stage_source_content_inner(staged: &mut StagedModelSource, hostname: &str) {
             staged.action = StagedSourceAction::SuppressedUnchanged;
         }
         ModelSourceChange::ContentChanged | ModelSourceChange::SuppressedChanged => {
+            staged.codex_history_changed = staged.discovered.provider == IntegrationProvider::Codex
+                && !staged
+                    .existing
+                    .as_ref()
+                    .is_some_and(|old| codex_appended(old, &contents));
             match parse_model_source(&staged.discovered, contents, hostname, true) {
                 Ok(parsed) => {
                     staged.action = StagedSourceAction::Replace;
@@ -3097,6 +3722,7 @@ fn parse_model_source(
         if identity_only {
             // The plan needs native graph metadata, not one payload per source.
             parsed.observations = Vec::new();
+            parsed.report_ids = Vec::new();
             parsed.diagnostics = Vec::new();
         }
         Ok(parsed)
@@ -3815,7 +4441,10 @@ fn commit_staged_model_source_inner(
             let mut parsed = parse_model_source(
                 &staged.discovered,
                 contents,
-                &crate::sessions::SessionIndex::local_hostname(),
+                inventoried
+                    .valid_native_source()
+                    .and_then(|native| native.hostname.as_deref())
+                    .unwrap_or("unknown"),
                 false,
             )
             .map_err(|error| format!("Model source reparse failed: {error:?}"))?;
@@ -3829,10 +4458,11 @@ fn commit_staged_model_source_inner(
             {
                 return Err("Model source identity changed between inventory and commit".into());
             }
+            let prefixes = remove_codex_fork_prefix(storage, staged, &mut parsed)?;
             let observation_count = i64::try_from(parsed.observations.len()).map_err(|_| {
                 "Model source observation count exceeds SQLite INTEGER range".to_string()
             })?;
-            let normalized = normalized_source_from_parse(
+            let mut normalized = normalized_source_from_parse(
                 &staged.discovered,
                 &parsed,
                 fingerprint,
@@ -3840,6 +4470,11 @@ fn commit_staged_model_source_inner(
                 attempted_at_ms,
                 observation_count,
             );
+            normalized.report_ids = parsed.report_ids;
+            normalized.codex_replay = CodexReplay {
+                history_changed: staged.refreshes_codex_forks(),
+                prefixes,
+            };
             let replacement =
                 storage.replace_model_source(&normalized, &parsed.observations, fingerprint)?;
             match replacement.outcome {
@@ -3921,6 +4556,8 @@ fn normalized_source_from_existing(
 ) -> NormalizedSource {
     let last_good = existing.map(|source| &source.last_good);
     NormalizedSource {
+        report_ids: Vec::new(),
+        codex_replay: CodexReplay::default(),
         provider: discovered.provider,
         source_root_key: discovered.source_root_key.to_owned(),
         source_key: discovered.source_key.clone(),
@@ -3963,6 +4600,8 @@ fn normalized_source_from_parse(
 ) -> NormalizedSource {
     let native = parsed.valid_native_source();
     NormalizedSource {
+        report_ids: Vec::new(),
+        codex_replay: CodexReplay::default(),
         provider: discovered.provider,
         source_root_key: discovered.source_root_key.to_owned(),
         source_key: discovered.source_key.clone(),
@@ -3977,8 +4616,8 @@ fn normalized_source_from_parse(
         agent_nickname: native.and_then(|source| source.agent_nickname.clone()),
         cwd: native.and_then(|source| source.cwd.clone()),
         hostname: native.and_then(|source| source.hostname.clone()),
-        first_activity_at_ms: native.map(|source| source.first_activity_at_ms),
-        last_activity_at_ms: native.map(|source| source.last_activity_at_ms),
+        first_activity_at_ms: native.and_then(|source| source.first_activity_at_ms),
+        last_activity_at_ms: native.and_then(|source| source.last_activity_at_ms),
         mtime_ns: Some(fingerprint.fast().mtime_ns()),
         size_bytes: Some(fingerprint.fast().size_bytes()),
         content_sha256: Some(fingerprint.content_sha256().to_owned()),
@@ -4032,6 +4671,9 @@ pub(crate) fn emit_model_analytics_updated(
     };
     if let Err(error) = app_handle.emit(MODEL_ANALYTICS_UPDATED_EVENT, event) {
         log::warn!("Model analytics update event could not be delivered: {error}");
+    }
+    if data_changed && let Err(error) = app_handle.emit("tokens-updated", ()) {
+        log::warn!("Token update event could not be delivered: {error}");
     }
 }
 

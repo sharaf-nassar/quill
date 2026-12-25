@@ -294,6 +294,17 @@ async fn report_tokens(
     if payload.cwd.as_ref().is_some_and(|c| c.len() > MAX_CWD_LEN) {
         return (StatusCode::BAD_REQUEST, "cwd too long".to_string());
     }
+    if payload.event_id.as_ref().is_some_and(|id| {
+        id.trim().is_empty() || id.len() > MAX_STRING_LEN || id.chars().any(char::is_control)
+    }) || payload
+        .observed_at
+        .is_some_and(|at| at.timestamp() < 0 || at > Utc::now() + chrono::TimeDelta::minutes(5))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Invalid token event identity or time".to_string(),
+        );
+    }
     if payload.input_tokens < 0
         || payload.output_tokens < 0
         || payload.cache_creation_input_tokens < 0
@@ -315,7 +326,14 @@ async fn report_tokens(
         );
     }
 
-    match crate::with_ingest_write_permit(|| state.storage.store_token_snapshot(&payload)) {
+    let storage = state.storage;
+    match tokio::task::spawn_blocking(move || {
+        crate::with_ingest_write_permit(|| storage.store_token_snapshot(&payload))
+    })
+    .await
+    .map_err(|error| error.to_string())
+    .and_then(|result| result)
+    {
         Ok(()) => {
             let _ = state.app_handle.emit("tokens-updated", ());
             (StatusCode::OK, "ok".to_string())
@@ -867,29 +885,6 @@ fn pushed_pi_parent(lineage: Option<&PiLineage>) -> Option<String> {
 
 fn allows_unvalidated_search_notify(provider: IntegrationProvider) -> bool {
     provider != IntegrationProvider::Pi
-}
-
-fn index_session_messages_in_background(
-    app_handle: tauri::AppHandle,
-    session_index: Arc<sessions::SessionIndex>,
-    payload: SessionMessagesPayload,
-    extracted: Vec<sessions::ExtractedMessage>,
-) {
-    let _task = tokio::task::spawn_blocking(move || {
-        let host = payload.host.clone();
-        let project = payload.project.clone();
-        let result =
-            session_index.append_messages_batch(payload.provider, &project, &host, &extracted);
-
-        match result {
-            Ok(count) => {
-                let _ = app_handle.emit("sessions-index-updated", count);
-            }
-            Err(err) => {
-                log::error!("Failed to index session messages: {err}");
-            }
-        }
-    });
 }
 
 #[derive(Clone, Copy)]
@@ -1783,51 +1778,54 @@ async fn post_session_messages(
             .into_response();
     }
 
-    let analytics_payload = payload.clone();
-    let storage = state.storage;
-    let analytics_result = tokio::task::spawn_blocking(move || {
-        crate::with_rollup_backfill_write_permit(|| {
-            persist_remote_session_analytics(storage, &analytics_payload)
-        })
-    })
-    .await;
-    match analytics_result {
-        Ok(Ok(())) => {
-            let _ = state.app_handle.emit("transcript-analytics-updated", ());
-        }
-        Ok(Err(error)) => {
+    // SQLite commits independently. A retry after a Search failure reuses
+    // the same analytics event/action keys and replaces only these messages.
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = crate::with_rollup_backfill_write_permit(|| {
+            persist_remote_session_analytics(state.storage, &payload)
+        }) {
             log::error!("Failed to persist remote session analytics: {error}");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to persist session analytics".to_string(),
-            )
-                .into_response();
+                "Failed to persist session analytics",
+            );
         }
-        Err(error) => {
-            log::error!("Remote session analytics worker failed: {error}");
+        let _ = state.app_handle.emit("transcript-analytics-updated", ());
+        let Some(index) = &state.session_index else {
             return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to persist session analytics".to_string(),
-            )
-                .into_response();
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session index not available",
+            );
+        };
+        let extracted = extract_remote_session_messages(&payload);
+        match index.append_messages_batch(
+            payload.provider,
+            &payload.project,
+            &payload.host,
+            &extracted,
+        ) {
+            Ok(count) => {
+                let _ = state.app_handle.emit("sessions-index-updated", count);
+                (StatusCode::ACCEPTED, "persisted")
+            }
+            Err(error) => {
+                log::error!("Failed to index session messages: {error}");
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Failed to index session messages",
+                )
+            }
         }
-    }
-
-    // Search indexing is independent and best effort. The response above is
-    // gated only by the committed SQLite analytics transaction.
-    let extracted = extract_remote_session_messages(&payload);
-
-    if let Some(idx) = &state.session_index {
-        index_session_messages_in_background(
-            state.app_handle.clone(),
-            idx.clone(),
-            payload,
-            extracted,
-        );
-    } else {
-        log::warn!("Session index unavailable after committed remote analytics write");
-    }
-    (StatusCode::ACCEPTED, "persisted".to_string()).into_response()
+    })
+    .await
+    .unwrap_or_else(|error| {
+        log::error!("Remote session messages worker failed: {error}");
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Failed to persist session messages",
+        )
+    })
+    .into_response()
 }
 
 // --- Session search/context/facets GET endpoints ---

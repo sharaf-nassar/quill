@@ -163,23 +163,28 @@ function assemble(
 export function useExploreSeries(range: ExploreRange): ExploreSeriesResult {
   const request = useCallback(async (): Promise<ExploreSeriesData> => {
     const days = EXPLORE_RANGE_DAYS[range];
+    const overviewRequest = invoke<ModelUsageOverviewResponse>("get_model_usage_overview", {
+      range,
+      provider: null,
+    });
     const [overview, activitySeries, runtime, tokenHistory, codeHistory] =
       await Promise.all([
-        invoke<ModelUsageOverviewResponse>("get_model_usage_overview", {
-          range,
-          provider: null,
-        }),
+        overviewRequest,
         invoke<ActivitySeriesResponse>("get_activity_series", {
           range,
           buckets: days,
         }),
         invoke<LlmRuntimeStats>("get_llm_runtime_stats", { range }),
-        invoke<TokenDataPoint[]>("get_token_history", {
-          range,
-          hostname: null,
-          sessionId: null,
-          cwd: null,
-        }),
+        // A cached overview can predate this fetch. Reuse its exact daily grid.
+        overviewRequest.then(({ generatedAt }) =>
+          invoke<TokenDataPoint[]>("get_token_history", {
+            range,
+            gridEnd: generatedAt,
+            hostname: null,
+            sessionId: null,
+            cwd: null,
+          }),
+        ),
         invoke<CodeStatsHistoryPoint[]>("get_code_stats_history", { range }),
       ]);
     return assemble(

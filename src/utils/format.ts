@@ -32,22 +32,40 @@ export function formatRecency(timestamp: string, nowMs: number): string {
 	return `${Math.floor(hours / 24)}d`;
 }
 
-function agentModelFamily(provider: IntegrationProvider, modelId: string) {
-	const matches = (family: string) =>
-		new RegExp(`(^|[-_.])${family}($|[-_.])`, "i").test(modelId);
-	const claude = [["Opus", 0], ["Sonnet", 1], ["Haiku", 2], ["Fable", 3]] as const;
-	const codex = [["Sol", 0], ["Terra", 1], ["Luna", 2]] as const;
-	const known = provider === "claude" ? claude
-		: provider === "codex" ? codex
-			: provider === "pi" ? [...claude, ...codex]
-				: [];
-	const family = known.find(([label]) => matches(label));
-	return family ? { label: family[0], rank: family[1] } : { label: modelId, rank: 100 };
+// Claude 3 and GPT put versions before the family, newer Claude IDs after it.
+// Bound each part so a snapshot date never becomes a version.
+function modelFamily(label: string, rank: number) {
+	const version = String.raw`(\d{1,2}(?:-\d{1,2})?)`;
+	const pattern = new RegExp(`(?:^|-)(?:${version}-)?${label}(?:-${version})?(?=$|-)`, "i");
+	return { label, rank, pattern };
 }
 
-/** The same short family label the agent rail renders, for any other session datum. */
-export function formatSessionModel(provider: IntegrationProvider, modelId: string): string {
-	return agentModelFamily(provider, modelId).label;
+const modelFamilies = [
+	...["Opus", "Sonnet", "Haiku", "Fable"].map(modelFamily),
+	modelFamily("Astra", -1),
+	...["Sol", "Terra", "Luna"].map(modelFamily),
+];
+
+function agentModelFamily(modelId: string) {
+	const id = modelId.slice(modelId.lastIndexOf("/") + 1);
+	const name = id.split(/[@:[]/, 1)[0].replace(/[_. ]/g, "-");
+	for (const family of modelFamilies) {
+		const match = family.pattern.exec(name);
+		if (!match) continue;
+		const version = (match[1] ?? match[2])?.replace("-", ".");
+		return {
+			label: version ? `${family.label} ${version}` : family.label,
+			rank: family.rank,
+		};
+	}
+	// Keep the version visible even when Pi prefixes an already compact model ID.
+	const compact = id.replace(/^minimax-(?=m\d)/i, "");
+	return { label: /^(?:(?:gpt|glm)-|m)\d/i.test(compact) ? compact : modelId, rank: 100 };
+}
+
+/** Shared compact family and version for session rows, agent rails and legends. */
+export function formatSessionModel(modelId: string): string {
+	return agentModelFamily(modelId).label;
 }
 
 export function formatExtrapolatedRuntime(
@@ -65,7 +83,6 @@ export function formatExtrapolatedRuntime(
 }
 
 export function formatObservedSessionAgents(
-	provider: IntegrationProvider,
 	agents: readonly ObservedSessionAgent[] | null,
 	runtimeAsOfMs: number | null,
 	nowMs: number,
@@ -77,7 +94,7 @@ export function formatObservedSessionAgents(
 	return (agents ?? [])
 		.filter((agent): agent is ObservedSessionAgent & { model_id: string } => agent.model_id !== null)
 		.map((agent) => {
-			const family = agentModelFamily(provider, agent.model_id);
+			const family = agentModelFamily(agent.model_id);
 			const runtime = formatExtrapolatedRuntime(
 				agent.runtime_secs,
 				runtimeAsOfMs,

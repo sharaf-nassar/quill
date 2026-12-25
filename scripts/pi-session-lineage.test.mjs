@@ -158,10 +158,10 @@ test("Pi linked rail shortens model ids the same way the agent rail does", () =>
 	}));
 
 	// The same model family renders the same short label on both rails.
-	assert.match(agentRail, />Sonnet</);
-	assert.match(linkedRail, />Sonnet</);
+	assert.match(agentRail, />Sonnet 4\.5</);
+	assert.match(linkedRail, />Sonnet 4\.5</);
 	// A Codex-family linked child gets its own short label.
-	assert.match(linkedRail, />Sol</);
+	assert.match(linkedRail, />Sol 5\.6</);
 	// Raw ids stay in the accessible label, never in the visible chip.
 	assert.match(linkedRail, /aria-label="Live linked session child-claude, model claude-sonnet-4-5"/);
 	assert.match(linkedRail, /aria-label="Live linked session child-codex, model cliproxyapi\/gpt-5\.6-sol"/);

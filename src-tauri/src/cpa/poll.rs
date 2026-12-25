@@ -495,7 +495,6 @@ pub(crate) async fn refresh(
     match inventory {
         Ok(files) => {
             state.source_failure = None;
-            state.source_failures = 0;
             state.source_retry_at = None;
             observations = poll_account_snapshots(
                 client.as_ref().expect("validated client"),
@@ -505,6 +504,10 @@ pub(crate) async fn refresh(
                 force,
             )
             .await;
+            // Inventory success alone does not prove management quota calls recovered.
+            if state.source_failure.is_none() {
+                state.source_failures = 0;
+            }
         }
         Err(error) => {
             state.source_failures = state.source_failures.saturating_add(1);

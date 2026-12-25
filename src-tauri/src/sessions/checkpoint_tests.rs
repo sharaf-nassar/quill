@@ -70,7 +70,11 @@ fn checkpoint_readers_see_complete_replacements() {
         r#"{"sources":{"source":{"mtime_ns":1,"size_bytes":2,"session_id":"native"}}}"#,
     )
     .unwrap();
-    index.state.lock().unwrap().sources = legacy.sources;
+    {
+        let mut state = index.state.lock().unwrap();
+        state.sources = legacy.sources;
+        state.dirty = true;
+    }
     index.save_state().unwrap();
     let mut old_bytes = Vec::new();
     std::io::Read::read_to_end(&mut old, &mut old_bytes).unwrap();

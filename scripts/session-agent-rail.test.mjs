@@ -30,13 +30,13 @@ test("active agent rail starts with one decorative live indicator", () => {
 	const agents = [
 		{
 			agentId: "agent-1",
-			model: "Sol",
+			model: "Sol 5.6",
 			runtime: "17m",
 			ariaLabel: "gpt-5.6-sol, agent agent-1, 17m active runtime",
 		},
 		{
 			agentId: "agent-2",
-			model: "Terra",
+			model: "Terra 5.6",
 			runtime: "4m",
 			ariaLabel: "gpt-5.6-terra, agent agent-2, 4m active runtime",
 		},
