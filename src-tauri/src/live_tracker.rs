@@ -1891,6 +1891,18 @@ impl LiveTracker {
         true
     }
 
+    /// Whether any agent session showed activity inside the idle window. A
+    /// recovering Pi session counts: its agent may be mid-turn, and nothing
+    /// but that agent's next lifecycle event clears the flag.
+    pub(crate) fn has_live_sessions(&self, now: DateTime<Utc>) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .sessions
+            .values()
+            .any(|session| now - session.last_activity < IDLE_AFTER)
+    }
+
     /// Session ids folded so far, for tests outside this module.
     #[cfg(test)]
     pub(crate) fn folded_session_ids(&self) -> Vec<String> {

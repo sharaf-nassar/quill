@@ -458,9 +458,9 @@ Key runtime and dev dependencies for both frontend and backend.
 
 ### Frontend Runtime
 
-React 19, React DOM, Tauri API v2, the Tauri updater plugin, Sentry React 10, DOMPurify 3.4, and Marked 18.
+React 19, React DOM, Tauri API v2, Sentry React 10, DOMPurify 3.4, and Marked 18.
 
-Recharts was removed with the widget redesign — all visualization is the internal SVG kit. The process JS binding and Rust plugin were removed together; the window-state JS binding is gone while its Rust plugin remains.
+Recharts was removed with the widget redesign — all visualization is the internal SVG kit. The process JS binding and Rust plugin were removed together; the window-state and updater JS bindings are gone while their Rust plugins remain.
 
 ### Frontend Dev
 

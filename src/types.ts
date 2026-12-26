@@ -328,9 +328,14 @@ export type BreakdownMode = "hosts" | "projects" | "sessions" | "skills" | "hook
 
 export type SortMode = "relevance" | "recency";
 
-export interface PendingUpdate {
-  version: string;
-  downloadAndInstall: () => Promise<void>;
+/** Mirrors `AppUpdateStatus` in `src-tauri/src/updater.rs`. */
+export interface AppUpdateStatus {
+  /** The newer release the last check found, or null when up to date. */
+  version: string | null;
+  /** A download or install is running, whoever started it. */
+  installing: boolean;
+  /** False where an install needs a person, which hides the Settings toggle. */
+  autoInstallSupported: boolean;
 }
 
 // Integration provider types
@@ -442,6 +447,7 @@ export interface RuntimeSettings {
   liveUsageIntervalSeconds: number;
   alwaysOnTop: boolean;
   crashReportingEnabled: boolean;
+  autoUpdateEnabled: boolean;
 }
 
 export interface IntegrationFeatures {

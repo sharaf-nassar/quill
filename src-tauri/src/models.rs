@@ -968,6 +968,8 @@ pub struct RuntimeSettings {
     pub live_usage_interval_seconds: i64,
     pub always_on_top: bool,
     pub crash_reporting_enabled: bool,
+    /// Install found releases unattended. Opt-in: it restarts Quill on its own.
+    pub auto_update_enabled: bool,
 }
 
 impl Default for RuntimeSettings {
@@ -977,6 +979,7 @@ impl Default for RuntimeSettings {
             live_usage_interval_seconds: 180,
             always_on_top: false,
             crash_reporting_enabled: false,
+            auto_update_enabled: false,
         }
     }
 }

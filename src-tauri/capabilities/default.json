@@ -24,7 +24,6 @@
     "core:webview:allow-set-webview-zoom",
     "core:tray:default",
     "window-state:default",
-    "updater:default",
     "log:default",
     "dialog:default",
     "opener:allow-open-url",

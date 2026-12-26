@@ -22,12 +22,12 @@ test("public docs describe Pi without claiming Limits support", () => {
 	);
 });
 
-test("README distinguishes hook HTTP telemetry from Pi transcript ingestion", () => {
+test("README distinguishes Stop-hook reports from Pi transcript ingestion", () => {
 	const readme = docs["README.md"];
 	const tokenTracking = readme.match(/### Token tracking\n\n([\s\S]*?)\n\n### Code stats/)?.[1] ?? "";
 	assert.match(
 		tokenTracking,
-		/Claude Code and Codex hook telemetry uses the authenticated local HTTP server/,
+		/retained Claude Code and Codex transcripts\. Stop hooks send keyed reports to the authenticated local or configured remote receiver/,
 	);
 	assert.match(tokenTracking, /Pi usage is ingested watcher-side from `AssistantMessage` transcript entries/);
 	assert.doesNotMatch(tokenTracking, /Pi[^\n]*(?:HTTP|hook)|(?:HTTP|hook)[^\n]*Pi/i);

@@ -182,6 +182,7 @@ const runtimeSettings: RuntimeSettings = {
   liveUsageIntervalSeconds: 180,
   alwaysOnTop: true,
   crashReportingEnabled: false,
+  autoUpdateEnabled: false,
 };
 
 // --- Live usage (utilization is a 0–100 percentage; thresholds 50 / 80) -------
@@ -2606,6 +2607,11 @@ const fixtures: Record<string, FixtureHandler> = {
   sync_search_index: () => 0,
   // release notes / updates
   get_release_notes: () => [],
+  get_app_update_status: () => ({
+    version: null,
+    installing: false,
+    autoInstallSupported: true,
+  }),
   // misc no-ops
   set_indicator_primary_provider: () => null,
   set_minimax_api_key: () => null,

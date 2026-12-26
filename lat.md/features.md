@@ -370,7 +370,7 @@ Top-tabs navigation hosts five panels: General, Integrations, Context, Performan
 
 | Tab | Panel | Settings |
 | ----- | ------- | ---------- |
-| General | [[src/components/settings/GeneralTab.tsx]] | Always-on-top toggle, an Advanced section with the current-config summary and "Reset to defaults" button covering runtime settings only, a "Help improve Quill" toggle that drives the [[features#Crash Reporting]] opt-out, and an About section described in [[features#Settings Window#Version and Release Notes]] |
+| General | [[src/components/settings/GeneralTab.tsx]] | Always-on-top toggle, the [[features#Start on Boot]] and [[features#Automatic Updates]] toggles, an Advanced section with the current-config summary and "Reset to defaults" button covering runtime settings only, a "Help improve Quill" toggle that drives the [[features#Crash Reporting]] opt-out, and an About section described in [[features#Settings Window#Version and Release Notes]] |
 | Integrations | [[src/components/settings/IntegrationsTab.tsx]] | Status provider selector, Rescan PATH, Activity tracking master toggle, per-provider enable/disable confirmations (with Pi executable-extension consent and MiniMax API key prompt), in-place MiniMax API-key edit form, and the CPA connection lifecycle |
 | Context | [[src/components/settings/ContextTab.tsx]] | Working Context Preservation global toggle, Context savings telemetry sub-toggle (gated on context preservation), and the [[features#Brevity Profile]] global toggle (gated on having any provider enabled), each with descriptive copy explaining what gets installed |
 | Performance | [[src/components/settings/PerformanceTab.tsx]] | Live-usage refresh enable + interval (60–600s), model-index rebuild and committed progress from [[frontend#Frontend#Components#Model Rollup Maintenance]], manual database compaction, and the manual retention prune control described in [[frontend#Frontend#Components#Retention Control]] |
@@ -526,7 +526,7 @@ Always-on background tasks expose enable/interval toggles through a single `Runt
 
 Always-on-top defaults to off on fresh installs and after Reset to defaults. Startup reads the same runtime settings as Settings and the titlebar, preserves saved `true` or `false` values, and initializes the main window and tray checkmark from that result. The old `widget_ui_v1` seed no longer writes an enabled preference.
 
-[[src-tauri/src/lib.rs#get_runtime_settings]] reads `live_usage.enabled`, `live_usage.interval_seconds`, `always_on_top`, and `crash_reporting.opt_in` from SQLite. [[src-tauri/src/lib.rs#set_runtime_settings]] and the tray's Always-on-Top item both enter [[src-tauri/src/lib.rs#apply_runtime_settings]], whose nonblocking gate admits one writer, requires a live main window for a changed topmost value, applies that native request first, saves every runtime field atomically, synchronizes the tray checkmark, and emits `runtime-settings-updated` so [[src/hooks/useRuntimeSettings.ts#useRuntimeSettings]] mirrors the committed result. Concurrent IPC returns a busy error; a concurrent tray action restores its auto-toggled checkmark from committed settings without blocking the event-loop thread. The tray item's checked value is authoritative intent because it auto-toggles before its event; the backend does not invert a lagging native getter. A reported failure restores prior native, persisted, and checkitem state and emits no desired result. Tauri success does not prove compositor acknowledgement, so a platform window manager may still delay or ignore the request. Toggling `crash_reporting.opt_in` calls [[src-tauri/src/crash_reporting.rs#set_enabled]] immediately; live-usage values are reread each loop.
+[[src-tauri/src/lib.rs#get_runtime_settings]] reads `live_usage.enabled`, `live_usage.interval_seconds`, `always_on_top`, `crash_reporting.opt_in`, and `updates.auto_install` from SQLite. [[src-tauri/src/lib.rs#set_runtime_settings]] and the tray's Always-on-Top item both enter [[src-tauri/src/lib.rs#apply_runtime_settings]], whose nonblocking gate admits one writer, requires a live main window for a changed topmost value, applies that native request first, saves every runtime field atomically, synchronizes the tray checkmark, and emits `runtime-settings-updated` so [[src/hooks/useRuntimeSettings.ts#useRuntimeSettings]] mirrors the committed result. Concurrent IPC returns a busy error; a concurrent tray action restores its auto-toggled checkmark from committed settings without blocking the event-loop thread. The tray item's checked value is authoritative intent because it auto-toggles before its event; the backend does not invert a lagging native getter. A reported failure restores prior native, persisted, and checkitem state and emits no desired result. Tauri success does not prove compositor acknowledgement, so a platform window manager may still delay or ignore the request. Toggling `crash_reporting.opt_in` calls [[src-tauri/src/crash_reporting.rs#set_enabled]] immediately; live-usage values are reread each loop.
 
 ### MiniMax API Key Update
 
@@ -633,6 +633,54 @@ Sync runs on the blocking pool from the post-startup task ahead of [[src-tauri/s
 [[src/hooks/useAutostart.ts#useAutostart]] reads [[src-tauri/src/autostart.rs#get_autostart_enabled]] and toggles through [[src-tauri/src/autostart.rs#set_autostart_enabled]].
 
 The setter writes the marker before touching the entry: an explicit choice settles the default, and if the marker cannot be written the entry is left exactly as the toggle displays it. The hook reports `null`, hiding the row, whenever the status call fails: unmanaged builds, and the web UI, whose allowlist denies both commands. A failed toggle surfaces as a toast and leaves the displayed state unchanged.
+
+## Automatic Updates
+
+Quill installs new releases on its own once the user turns on "Update automatically" in the General settings tab. It is off by default, because the install restarts Quill without being asked.
+
+### One owner
+
+[[src-tauri/src/updater.rs]] owns the release check, the update status, and the only install path, so the webview holds no updater capability and two installs cannot overlap.
+
+[[src-tauri/src/updater.rs#spawn]] checks the feed 15 seconds after startup and every four hours, whether or not the widget is hidden in the tray. A failed check keeps the last known answer. The found version and an `installing` flag form `AppUpdateStatus`, read through `get_app_update_status` and pushed as `app-update-status`. The titlebar button, the tray dialog, and the automatic path all take [[src-tauri/src/updater.rs#InstallGuard]] before downloading; a second caller is refused, and a failed install releases the guard so the button comes back. A tray install that is refused or fails says so in a native dialog.
+
+Every request carries a 30-second connect timeout and a 60-second read-stall timeout, set in [[src-tauri/src/updater.rs#check]] and inherited by the download. Without them a peer that accepts the connection and then goes silent would stop the check loop, or hold the install guard, until Quill restarts. There is no total timeout, so a slow download still completes.
+
+### Idle gate
+
+An automatic install waits until a restart would interrupt nobody, as judged by [[src-tauri/src/updater.rs#is_idle]] once a minute.
+
+A restart closes every Quill window and takes the local server away from running agents for a few seconds. So the gate holds an update back while any window other than the widget is visible, while the widget has focus, while a maintenance run holds the ingest quiesce lease, and while [[src-tauri/src/live_tracker.rs#LiveTracker#has_live_sessions]] reports an agent session with activity inside the 15-minute idle window. A recovering Pi session counts, since its agent may be mid-turn. The widget being visible does not count: that is its resting state. With activity tracking off there are no sessions to consult, and only the window and maintenance conditions apply. A user whose agents never go quiet is never restarted; the titlebar button keeps offering the release.
+
+The automatic path also stays off for the first five minutes after startup. The live tracker's cold sweep has to finish before the gate can see agents that were already running, and a restart seconds after someone opens Quill is an interruption.
+
+The gate is tested twice, before the download and again after it, since a download can outlast the idle window it started in. A release downloaded into a busy moment is dropped and fetched again later.
+
+### Fresh release
+
+[[src-tauri/src/updater.rs#auto_install]] re-checks the feed when the gate opens and installs that answer, the same way the titlebar button does.
+
+The version the loop acts on can be four hours old. Re-checking keeps an unattended install from applying a release that was withdrawn in the meantime, and from restarting twice when a newer one replaced it. The loop reads the shared found version, not a copy of its own, so a release first seen by a tray check is installed too.
+
+### One attempt per version
+
+`updates.auto_install_attempted_version` records a version just before its automatic install, and [[src-tauri/src/updater.rs#auto_install_due]] skips a recorded version.
+
+Without it, a release that installs "successfully" but leaves the old version running would restart Quill on every launch, and one that cannot be installed would retry every four hours. The titlebar button still offers a skipped version, and a manual install reports the error. A failed check or download is not recorded: the automatic path pauses until the next periodic check, four hours later, so a release that keeps failing is not fetched again every minute. The marker is read through `get_settings`, because `get_setting` reports a failed read as absent.
+
+### Supported builds
+
+[[src-tauri/src/updater.rs#unattended_install_supported]] limits the automatic path to builds that can install with nobody at the keyboard.
+
+It excludes `tauri dev` and demo runs, which must never replace the installed app. On Linux it requires an AppImage in a directory the user can write: other builds install a package through `pkexec`, which stops for a password. On macOS it requires that the user can move the app bundle, because the updater plugin otherwise blocks the main thread on an administrator prompt, freezing the widget until someone answers. [[src-tauri/src/updater.rs#user_can_replace]] makes both tests with `access(2)`; the macOS branch has not been run on a Mac. Where the result is false the Settings row is hidden and the manual paths are unchanged.
+
+On Windows the NSIS installer exits Quill and relaunches it itself, so the install call never returns there. A relaunch always shows the widget, including when it was hidden in the tray before the update.
+
+### Settings control
+
+[[src/components/settings/GeneralTab.tsx]] renders the toggle from [[src/hooks/useAppUpdate.ts#useAppUpdate]] and saves it as `autoUpdateEnabled` through the [[features#Settings Window#Runtime Settings IPC]] pair, so Reset to defaults turns it off. A failed save surfaces as a toast.
+
+[[src/components/widget/WidgetTitleBar.tsx]] draws the update button from the same status. With the setting on, the button stays visible while the idle gate holds the release back, and clicking it installs immediately. The hook registers its event listener before it reads the status, so a change between the two is not lost.
 
 ## AppImage Desktop Integration
 

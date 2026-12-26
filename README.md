@@ -147,7 +147,7 @@ chmod +x Quill_*_linux_amd64.AppImage
 ./Quill_*_linux_amd64.AppImage
 ```
 
-On first launch Quill offers to add itself to your applications menu (with an icon) — no manual `.desktop` setup needed. You can re-run this anytime from **Settings → General → "Install to applications menu"**. Once added, Quill auto-updates in place.
+On first launch Quill offers to add itself to your applications menu (with an icon) — no manual `.desktop` setup needed. You can re-run this anytime from **Settings → General → "Install to applications menu"**. Once added, updates replace that copy in place: Quill offers each release as a titlebar button, or installs it on its own once you turn on **Settings → General → "Update automatically"**.
 
 > Quill no longer ships a `.deb`: Debian installs can't use the in-app updater
 > (Tauri only self-updates AppImages), so they were stranded on whatever version
@@ -454,7 +454,7 @@ from the widget titlebar's settings key or the ⌘M / Ctrl+M accelerator.
 ### Desktop integration
 
 - **System tray** with Show Widget / Always on Top / Check for Update / Quit
-- **In-app updater** — checks on startup and every 4 hours; a cyan "Update" button then appears centered in the widget titlebar
+- **In-app updater** — checks on startup and every 4 hours; a cyan "Update" button then appears centered in the widget titlebar. With **Settings → General → "Update automatically"** on, Quill installs the release itself and restarts once no agent session is live and no other Quill window is open
 - Always-on-top toggle in the widget titlebar, sharing one persisted setting with the tray checkitem and Settings
 - Frameless, transparent, near-black flat surface with a drag-to-move titlebar and a resize border on all four edges and corners
 - Geometry belongs to you: the window resizes freely above a 320×200 floor with no ceiling, and both size and position are restored across restarts. Only the column below the titlebar scrolls, so the widget stays usable when dragged shorter than its content

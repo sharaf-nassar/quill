@@ -8,8 +8,8 @@
 # needs a manual `chmod +x` before it runs. This script removes that step: it
 # fetches the latest Quill AppImage, marks it executable, installs it to
 # ~/Applications/Quill.AppImage, and launches it. On first launch Quill offers
-# to add itself to your applications menu (with an icon) and auto-updates in
-# place afterward.
+# to add itself to your applications menu (with an icon) and updates in place
+# afterward: one click per release, or automatically once enabled in Settings.
 set -eu
 
 REPO="sharaf-nassar/quill"

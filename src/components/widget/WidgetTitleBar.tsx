@@ -1,8 +1,8 @@
 // WidgetTitleBar — the 360px widget's chrome contract.
 //
 // Everything the old `TitleBar` carried for the app lifecycle survives here in
-// widget form: the update affordance (centered, and only when the 4-hour
-// updater check found something), the close control (which hides to tray, it
+// widget form: the update affordance (centered, and only when the backend's
+// update check found something), the close control (which hides to tray, it
 // never quits), and the settings entry into the Manage workspace. New to the
 // widget: the always-on-top toggle, which reads and writes the single
 // persisted `always_on_top` setting so the tray checkitem and Settings stay in
@@ -14,12 +14,11 @@ import { useCallback } from "react";
 import { openManageWindow } from "../../lib/manageWindow";
 import { useRuntimeSettings } from "../../hooks/useRuntimeSettings";
 import { useToast } from "../../hooks/useToast";
-import type { PendingUpdate } from "../../types";
 
 export interface WidgetTitleBarProps {
-  /** Non-null once the updater check finds a release; shows the update button. */
-  pendingUpdate: PendingUpdate | null;
-  /** True while `install_app_update` is running. */
+  /** Non-null once the update check finds a release; shows the update button. */
+  updateVersion: string | null;
+  /** True while an install is running, requested here or automatic. */
   updating: boolean;
   onUpdate: () => void;
   /** Close-to-tray. The widget never exits from the titlebar. */
@@ -61,7 +60,7 @@ const CloseIcon = () => (
 );
 
 function WidgetTitleBar({
-  pendingUpdate,
+  updateVersion,
   updating,
   onUpdate,
   onClose,
@@ -90,15 +89,15 @@ function WidgetTitleBar({
       </div>
 
       <div className="wg-tb-center">
-        {pendingUpdate && (
+        {updateVersion && (
           <button
             type="button"
             className="wg-update"
             onClick={onUpdate}
             disabled={updating}
-            title={`Install Quill ${pendingUpdate.version} and restart`}
+            title={`Install Quill ${updateVersion} and restart`}
           >
-            {updating ? "Updating…" : `Update ${pendingUpdate.version}`}
+            {updating ? "Updating…" : `Update ${updateVersion}`}
           </button>
         )}
       </div>

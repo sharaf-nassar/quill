@@ -8,6 +8,7 @@ export const RUNTIME_SETTINGS_DEFAULTS: RuntimeSettings = {
   liveUsageIntervalSeconds: 180,
   alwaysOnTop: false,
   crashReportingEnabled: false,
+  autoUpdateEnabled: false,
 };
 
 export interface UseRuntimeSettingsResult {

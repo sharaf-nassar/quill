@@ -6,7 +6,7 @@
 // stored layout/size/split preference that fed them are gone — the window
 // manager owns the geometry, the user drags it, and the shell scrolls into
 // whatever size it is given. What survives here is the app-lifecycle work that
-// has no other home: usage polling, the four-hour update check, the
+// has no other home: usage polling, the update button's install request, the
 // right-click Refresh/Quit menu, and close-to-tray.
 //
 // See specs/018-widget-ui-redesign/plan.md#Affected Components.
@@ -15,17 +15,16 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { check } from "@tauri-apps/plugin-updater";
 import LimitsSection from "./components/widget/LimitsSection";
 import { openManageWindow } from "./lib/manageWindow";
 import ViewRegion from "./components/widget/ViewRegion";
 import WidgetTitleBar from "./components/widget/WidgetTitleBar";
+import { useAppUpdate } from "./hooks/useAppUpdate";
 import type { UseIntegrationsResult } from "./hooks/useIntegrations";
 import { useToast } from "./hooks/useToast";
-import type { CpaConnectionStatus, UsageData, PendingUpdate } from "./types";
+import type { CpaConnectionStatus, UsageData } from "./types";
 
 const USAGE_REFRESH_MS = 3 * 60_000;
-const UPDATE_CHECK_MS = 4 * 60 * 60_000;
 
 interface AppProps {
   integrations: UseIntegrationsResult;
@@ -38,8 +37,9 @@ function App({ integrations }: AppProps) {
   const [cpaConfigured, setCpaConfigured] = useState<boolean | null>(null);
   const [showMenu, setShowMenu] = useState(false);
   const [menuPos, setMenuPos] = useState({ x: 0, y: 0 });
-  const [pendingUpdate, setPendingUpdate] = useState<PendingUpdate | null>(null);
-  const [updating, setUpdating] = useState(false);
+  const appUpdate = useAppUpdate();
+  // Covers the gap between the click and the backend's `installing` status.
+  const [updateRequested, setUpdateRequested] = useState(false);
   const usageRequestRef = useRef<Promise<UsageData> | null>(null);
   const appliedUsageRequestRef = useRef<Promise<UsageData> | null>(null);
   const cpaStatusRequestRef = useRef<Promise<CpaConnectionStatus> | null>(null);
@@ -194,34 +194,16 @@ function App({ integrations }: AppProps) {
     };
   }, [hasUsageSource, liveProviderKey, refresh, usageSourcesLoading]);
 
-  const checkForUpdate = useCallback(() => {
-    check()
-      .then((update) => {
-        if (update) {
-          console.log(`Update available: ${update.version}`);
-          setPendingUpdate(update);
-        }
-      })
-      .catch((e) => console.log("Update check skipped:", e));
-  }, []);
-
-  useEffect(() => {
-    if (import.meta.env.DEV) return;
-    checkForUpdate();
-    const interval = setInterval(checkForUpdate, UPDATE_CHECK_MS);
-    return () => clearInterval(interval);
-  }, [checkForUpdate]);
-
   const handleUpdate = useCallback(async () => {
-    if (!pendingUpdate || updating) return;
-    setUpdating(true);
+    if (updateRequested) return;
+    setUpdateRequested(true);
     try {
       await invoke("install_app_update");
     } catch (e) {
       toast("error", `Update failed: ${e}`);
-      setUpdating(false);
+      setUpdateRequested(false);
     }
-  }, [pendingUpdate, updating, toast]);
+  }, [updateRequested, toast]);
 
   // Close-to-tray: the widget is a background instrument, so both the titlebar
   // control and the window manager's close request hide it, never exit.
@@ -290,8 +272,8 @@ function App({ integrations }: AppProps) {
   return (
     <div className="wg-shell" onContextMenu={handleContextMenu} onClick={closeMenu}>
       <WidgetTitleBar
-        pendingUpdate={pendingUpdate}
-        updating={updating}
+        updateVersion={appUpdate?.version ?? null}
+        updating={updateRequested || (appUpdate?.installing ?? false)}
         onUpdate={() => void handleUpdate()}
         onClose={() => void handleClose()}
       />

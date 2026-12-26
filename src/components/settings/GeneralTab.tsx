@@ -8,6 +8,7 @@ import {
 } from "../../hooks/useRuntimeSettings";
 import { useToast } from "../../hooks/useToast";
 import { useAppImageIntegration } from "../../hooks/useAppImageIntegration";
+import { useAppUpdate } from "../../hooks/useAppUpdate";
 import { useAutostart } from "../../hooks/useAutostart";
 import SettingRow from "./SettingRow";
 import Toggle from "./Toggle";
@@ -20,6 +21,7 @@ function GeneralTab({ runtime }: GeneralTabProps) {
   const { toast } = useToast();
   const appImage = useAppImageIntegration();
   const autostart = useAutostart();
+  const appUpdate = useAppUpdate();
   const [version, setVersion] = useState("");
 
   useEffect(() => {
@@ -107,10 +109,32 @@ function GeneralTab({ runtime }: GeneralTabProps) {
         />
       )}
 
+      {appUpdate?.autoInstallSupported && (
+        <SettingRow
+          label="Update automatically"
+          description="Install new Quill releases from GitHub and restart, once no agent session is live and no other Quill window is open. Off, the widget titlebar offers each release as a button."
+          control={
+            <Toggle
+              tone={runtime.settings.autoUpdateEnabled ? "on" : "off"}
+              pressed={runtime.settings.autoUpdateEnabled}
+              disabled={runtime.saving}
+              onClick={() =>
+                void runtime
+                  .save({
+                    ...runtime.settings,
+                    autoUpdateEnabled: !runtime.settings.autoUpdateEnabled,
+                  })
+                  .catch((err: unknown) => toast("error", String(err)))
+              }
+            />
+          }
+        />
+      )}
+
       {appImage.isAppImage && (
         <SettingRow
           label="Install to applications menu"
-          description="Add Quill to your desktop applications menu with an icon, and keep it auto-updating."
+          description="Add Quill to your desktop applications menu with an icon, and keep that entry on the newest version you run."
           control={
             appImage.integrated ? (
               <button type="button" className="settings-button" disabled>

@@ -42,6 +42,7 @@ mod transcript_identity;
 mod transcript_watcher;
 mod transcript_work;
 mod tray_keepalive;
+mod updater;
 pub mod web_allowlist;
 mod web_config;
 /// Identity-scoped web pairing credential and the HMAC sessions derived from
@@ -81,7 +82,6 @@ use tauri::{
     Emitter, Listener, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder,
 };
 use tauri_plugin_log::{Target, TargetKind};
-use tauri_plugin_updater::UpdaterExt;
 use tauri_plugin_window_state::{StateFlags, WindowExt};
 
 static STORAGE: OnceLock<Storage> = OnceLock::new();
@@ -338,6 +338,7 @@ const ALWAYS_ON_TOP_KEY: &str = "always_on_top";
 // runtime setting persisted every field, so a `true` there records the old
 // default rather than a user's decision to transmit.
 const CRASH_REPORTING_OPT_IN_KEY: &str = "crash_reporting.opt_in";
+const AUTO_UPDATE_KEY: &str = "updates.auto_install";
 
 // One-time marker for the widget's stored window size. The pre-widget main
 // window was a split-pane surface users had grown several hundred pixels wider
@@ -1619,74 +1620,6 @@ fn update_indicator_tray_summary(
     }
 }
 
-async fn check_for_update(app: &tauri::AppHandle) {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-
-    let updater = match app.updater() {
-        Ok(u) => u,
-        Err(e) => {
-            log::error!("Failed to create updater: {e}");
-            return;
-        }
-    };
-
-    match updater.check().await {
-        Ok(Some(update)) => {
-            let version = update.version.clone();
-            log::info!("Update available: {version}");
-            let app_handle = app.clone();
-            let ver = version.clone();
-            app.dialog()
-                .message(format!("Version {version} is available. Install now?"))
-                .title("Update Available")
-                .buttons(MessageDialogButtons::OkCancelCustom(
-                    "Install".into(),
-                    "Not Now".into(),
-                ))
-                .show(move |confirmed| {
-                    if confirmed {
-                        tauri::async_runtime::spawn(async move {
-                            let mut downloaded = 0u64;
-                            match update
-                                .download_and_install(
-                                    |chunk_length, _content_length| {
-                                        downloaded += chunk_length as u64;
-                                    },
-                                    || {},
-                                )
-                                .await
-                            {
-                                Ok(()) => {
-                                    log::info!("Update {ver} installed, relaunching...");
-                                    if let Err(error) = spawn_delayed_relaunch(&app_handle) {
-                                        log::error!(
-                                            "Failed to schedule relaunch after update {ver}: {error}"
-                                        );
-                                    } else {
-                                        app_handle.exit(0);
-                                    }
-                                }
-                                Err(e) => {
-                                    log::error!("Failed to install update: {e}");
-                                }
-                            }
-                        });
-                    }
-                });
-        }
-        Ok(None) => {
-            app.dialog()
-                .message("You're already running the latest version.")
-                .title("No Update Available")
-                .kind(MessageDialogKind::Info)
-                .show(|_| {});
-        }
-        Err(e) => {
-            log::error!("Update check failed: {e}");
-        }
-    }
-}
-
 /// First-run AppImage self-integration prompt (Feature 010).
 ///
 /// When running as an un-integrated AppImage, show a one-time native
@@ -1726,7 +1659,7 @@ async fn maybe_prompt_appimage_integration(app: &tauri::AppHandle) {
         ))
         .show(move |confirmed| {
             // This callback runs on the GTK main thread, not a Tokio worker, so
-            // it must never touch `block_in_place`. Mirror `check_for_update`:
+            // it must never touch `block_in_place`. Mirror `updater::check_from_tray`:
             // hop onto the async runtime and push the blocking filesystem work
             // (multi-MB copy) to the blocking pool, then show the result dialog.
             if confirmed {
@@ -4112,6 +4045,11 @@ fn load_runtime_settings(storage: &Storage) -> RuntimeSettings {
             CRASH_REPORTING_OPT_IN_KEY,
             defaults.crash_reporting_enabled,
         ),
+        auto_update_enabled: read_bool_setting(
+            storage,
+            AUTO_UPDATE_KEY,
+            defaults.auto_update_enabled,
+        ),
     }
 }
 
@@ -4134,6 +4072,10 @@ fn persist_runtime_settings(storage: &Storage, settings: &RuntimeSettings) -> Re
         (
             CRASH_REPORTING_OPT_IN_KEY,
             bool_setting_value(settings.crash_reporting_enabled),
+        ),
+        (
+            AUTO_UPDATE_KEY,
+            bool_setting_value(settings.auto_update_enabled),
         ),
     ])
 }
@@ -5589,49 +5531,6 @@ async fn get_release_notes(limit: Option<u32>) -> Result<Vec<releases::ReleaseNo
     releases::fetch_release_notes(limit).await
 }
 
-#[tauri::command]
-async fn install_app_update(app: tauri::AppHandle) -> Result<(), String> {
-    let updater = app
-        .updater()
-        .map_err(|e| format!("Failed to create updater: {e}"))?;
-
-    let update = updater
-        .check()
-        .await
-        .map_err(|e| format!("Failed to check for updates: {e}"))?
-        .ok_or_else(|| "No update available".to_string())?;
-
-    let version = update.version.clone();
-    let relaunch_binary = tauri::process::current_binary(&app.env())
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|error| format!("<unresolved: {error}>"));
-
-    log::info!(
-        "Installing update {version} from backend command; relaunch target: {relaunch_binary}"
-    );
-
-    update
-        .download_and_install(
-            |chunk_length, content_length| {
-                log::debug!(
-                    "Update {version} download chunk: {chunk_length} bytes (content_length={content_length:?})"
-                );
-            },
-            || {
-                log::debug!("Update {version} download finished");
-            },
-        )
-        .await
-        .map_err(|e| format!("Failed to install update {version}: {e}"))?;
-
-    log::info!("Update {version} installed; releasing single-instance lock and relaunching");
-
-    spawn_delayed_relaunch(&app)?;
-    app.exit(0);
-
-    Ok(())
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 /// Initialize one explicit database through Quill's production migrations.
 ///
@@ -5773,6 +5672,8 @@ fn finish_setup(app: &tauri::AppHandle, storage: &'static Storage) -> tauri::Res
 
     // startup_refresh is merged into the tray summary spawn below
     // to avoid redundant detect_all calls.
+
+    updater::spawn(app.clone());
 
     // Refresh live usage in the background. Interval and enable flag come
     // from RuntimeSettings so the Settings window can adjust both at runtime.
@@ -5962,7 +5863,7 @@ fn finish_setup(app: &tauri::AppHandle, storage: &'static Storage) -> tauri::Res
             "check_update" => {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    check_for_update(&app).await;
+                    updater::check_from_tray(&app).await;
                 });
             }
             "quit" => app.exit(0),
@@ -6036,7 +5937,7 @@ fn finish_setup(app: &tauri::AppHandle, storage: &'static Storage) -> tauri::Res
     // Feature 010 (FR-002): if running as an un-integrated AppImage,
     // offer one-time self-integration via a native prompt. Spawned async
     // so it never blocks GTK/webview startup (mirrors the tray
-    // check_for_update path). Inert on non-AppImage runtimes.
+    // update check). Inert on non-AppImage runtimes.
     {
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -6191,7 +6092,8 @@ pub fn run() {
             sessions::sync_search_index,
             hide_window,
             quit_app,
-            install_app_update,
+            updater::get_app_update_status,
+            updater::install_app_update,
             get_release_notes,
             appimage_integration::get_appimage_integration_status,
             appimage_integration::integrate_appimage,
