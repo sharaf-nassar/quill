@@ -398,7 +398,8 @@ where
 
     let payload = compute()?;
     let mut cache = cache.lock().unwrap();
-    // ponytail: FIFO at 64 request variants; no LRU bookkeeping for two small caches.
+    // shortcut: FIFO at 64 request variants, no LRU bookkeeping for two small caches;
+    // use LRU if one view ever needs more than 64 variants inside the TTL.
     if cache.len() >= 64
         && !cache.contains_key(&key)
         && let Some(oldest) = cache
@@ -1183,6 +1184,8 @@ pub(crate) fn range_from_timestamp(range: &str) -> String {
 /// Bucket count used when a caller does not ask for one — the widget's
 /// readout sparklines and hero chart are both drawn on an 8-point grid.
 const DEFAULT_SERIES_BUCKETS: u32 = 8;
+/// The runtime sparkline's own default; the widget draws it on seven buckets.
+const DEFAULT_RUNTIME_BUCKETS: u32 = 7;
 /// Ceiling on the bucket grid so a malformed argument cannot ask the
 /// aggregates for an unbounded number of columns.
 const MAX_SERIES_BUCKETS: u32 = 240;
@@ -1702,20 +1705,21 @@ fn runtime_overlap_secs(
     runtime_secs * overlap_ms as f64 / end_ms.saturating_sub(start_ms) as f64
 }
 
-/// Add a row's runtime to the seven equal sparkline buckets over
+/// Add a row's runtime to the equal sparkline buckets over
 /// `[from_ms, now_ms)`, prorated by overlap so the buckets sum to the total.
 fn add_runtime_to_sparkline(
-    buckets: &mut [f64; 7],
+    buckets: &mut [f64],
     runtime_secs: f64,
     start_ms: i64,
     end_ms: i64,
     from_ms: i64,
     now_ms: i64,
 ) {
-    let width_ms = (now_ms - from_ms) as f64 / 7.0;
+    let width_ms = (now_ms - from_ms) as f64 / buckets.len() as f64;
+    let last = buckets.len() - 1;
     for (index, bucket) in buckets.iter_mut().enumerate() {
         let bucket_start = from_ms + (width_ms * index as f64) as i64;
-        let bucket_end = if index == 6 {
+        let bucket_end = if index == last {
             now_ms
         } else {
             from_ms + (width_ms * (index + 1) as f64) as i64
@@ -3828,13 +3832,14 @@ fn shape_completed_runtime_rollup_stats(
     rows: CompletedRuntimeRollupRows,
     from: DateTime<Utc>,
     now: DateTime<Utc>,
+    bucket_count: usize,
 ) -> Result<LlmRuntimeStats, String> {
     let from_ms = from.timestamp_millis();
     let now_ms = now.timestamp_millis();
     let mut total_runtime_secs = 0.0_f64;
     let mut turn_count = 0_i64;
     let mut sessions = HashSet::<(String, String)>::new();
-    let mut bucket_sums = [0.0_f64; 7];
+    let mut bucket_sums = vec![0.0_f64; bucket_count];
 
     let mut add_span = |provider: String,
                         session_id: String,
@@ -3913,7 +3918,7 @@ fn shape_completed_runtime_rollup_stats(
         turn_count,
         session_count: sessions.len() as i64,
         avg_per_turn_secs,
-        sparkline: bucket_sums.to_vec(),
+        sparkline: bucket_sums,
     })
 }
 
@@ -18877,6 +18882,8 @@ impl Storage {
     /// * `None` or `Some("all")`: include parent + sub-agent rows.
     /// * `Some("parent_only")`: filter out sub-agent rows.
     ///
+    /// `buckets` sizes the sparkline grid; the Usage Explorer asks for one per day.
+    ///
     /// Runtime is the sum of per-chain logical turns clipped to the window
     /// (specs/008-runtime-redesign/contracts/llm-runtime-stats.md). Turn
     /// boundaries come from [`runtime_turn_end_between`] and open tails from
@@ -18887,7 +18894,11 @@ impl Storage {
         &self,
         range: &str,
         scope: Option<&str>,
+        buckets: Option<u32>,
     ) -> Result<LlmRuntimeStats, String> {
+        let bucket_count = buckets
+            .unwrap_or(DEFAULT_RUNTIME_BUCKETS)
+            .clamp(1, MAX_SERIES_BUCKETS) as usize;
         let now = query_now();
         let from = now - range_to_duration(range);
         let from_ms = from.timestamp_millis();
@@ -18968,7 +18979,7 @@ impl Storage {
 
         let events = match query_rows {
             RuntimeQueryRows::Rollup(rows) => {
-                return shape_completed_runtime_rollup_stats(rows, from, now);
+                return shape_completed_runtime_rollup_stats(rows, from, now, bucket_count);
             }
             RuntimeQueryRows::Events(events) => events,
         };
@@ -19033,7 +19044,7 @@ impl Storage {
             });
         }
         flush(chain_key.take(), &mut chain);
-        shape_completed_runtime_rollup_stats(rows, from, now)
+        shape_completed_runtime_rollup_stats(rows, from, now, bucket_count)
     }
 }
 
@@ -22905,7 +22916,7 @@ mod tests {
         );
         let stats = with_pinned_query_now(base + chrono::Duration::minutes(1), || {
             storage
-                .get_llm_runtime_stats("30d", Some("pi"))
+                .get_llm_runtime_stats("30d", Some("pi"), None)
                 .expect("read sustained Pi runtime")
         });
         assert_eq!(stats.turn_count, 1);
@@ -23571,13 +23582,13 @@ mod tests {
         set_status("running");
         with_pinned_query_now(pinned_now, || {
             storage
-                .get_llm_runtime_stats("30d", None)
+                .get_llm_runtime_stats("30d", None, None)
                 .expect("warm raw runtime read")
         });
         set_status("complete");
         with_pinned_query_now(pinned_now, || {
             storage
-                .get_llm_runtime_stats("30d", None)
+                .get_llm_runtime_stats("30d", None, None)
                 .expect("warm union runtime read")
         });
 
@@ -23594,7 +23605,7 @@ mod tests {
                 let started = Instant::now();
                 with_pinned_query_now(pinned_now, || {
                     storage
-                        .get_llm_runtime_stats("30d", None)
+                        .get_llm_runtime_stats("30d", None, None)
                         .expect("measure runtime read")
                 });
                 samples.push(started.elapsed());
@@ -31051,7 +31062,7 @@ mod tests {
             .expect("seed hybrid runtime source");
         let reference = with_pinned_query_now(pinned_now.with_timezone(&Utc), || {
             storage
-                .get_llm_runtime_stats("30d", None)
+                .get_llm_runtime_stats("30d", None, None)
                 .expect("raw runtime reference")
         });
         eprintln!("runtime_reference={reference:?}");
@@ -31063,7 +31074,7 @@ mod tests {
             .expect("complete runtime backfill");
         let hybrid = with_pinned_query_now(pinned_now.with_timezone(&Utc), || {
             storage
-                .get_llm_runtime_stats("30d", None)
+                .get_llm_runtime_stats("30d", None, None)
                 .expect("hybrid runtime stats")
         });
         assert!((hybrid.total_runtime_secs - reference.total_runtime_secs).abs() < 1e-6);
@@ -31084,7 +31095,7 @@ mod tests {
         }
         let suppressed = with_pinned_query_now(pinned_now.with_timezone(&Utc), || {
             storage
-                .get_llm_runtime_stats("30d", None)
+                .get_llm_runtime_stats("30d", None, None)
                 .expect("suppressed runtime stats")
         });
         assert_eq!(suppressed.turn_count, 0);
@@ -31232,7 +31243,7 @@ mod tests {
         let pinned_now = (base + chrono::Duration::minutes(5)).with_timezone(&Utc);
         let before = with_pinned_query_now(pinned_now, || {
             storage
-                .get_llm_runtime_stats("30d", None)
+                .get_llm_runtime_stats("30d", None, None)
                 .expect("raw stats")
         });
         assert_eq!(before.turn_count, 2);
@@ -31265,7 +31276,7 @@ mod tests {
             .expect("complete runtime backfill");
         let after = with_pinned_query_now(pinned_now, || {
             storage
-                .get_llm_runtime_stats("30d", None)
+                .get_llm_runtime_stats("30d", None, None)
                 .expect("completed stats")
         });
         assert_eq!(after.turn_count, before.turn_count);
@@ -31319,7 +31330,7 @@ mod tests {
             .expect("seal Pi runtime source");
         let sealed = with_pinned_query_now(pinned_now, || {
             storage
-                .get_llm_runtime_stats("30d", None)
+                .get_llm_runtime_stats("30d", None, None)
                 .expect("sealed stats")
         });
         assert_eq!(sealed.turn_count, before.turn_count);
@@ -31613,7 +31624,7 @@ mod tests {
             (base + chrono::Duration::seconds(700)).with_timezone(&Utc),
             || {
                 storage
-                    .get_llm_runtime_stats("30d", None)
+                    .get_llm_runtime_stats("30d", None, None)
                     .expect("Pi runtime")
             },
         );
@@ -31998,7 +32009,7 @@ mod tests {
         let read = |range: &str| {
             with_pinned_query_now(now, || {
                 storage
-                    .get_llm_runtime_stats(range, None)
+                    .get_llm_runtime_stats(range, None, None)
                     .expect("runtime stats")
             })
         };
@@ -32435,7 +32446,7 @@ mod tests {
             DateTime::parse_from_rfc3339("2026-01-15T11:00:00Z")
                 .expect("parse pinned runtime now")
                 .with_timezone(&Utc),
-            || storage.get_llm_runtime_stats("30d", None),
+            || storage.get_llm_runtime_stats("30d", None, None),
         )
         .expect("read pruned runtime stats");
         assert_eq!(stats.turn_count, 1);
@@ -32530,7 +32541,7 @@ mod tests {
 
         let all = with_pinned_query_now(pinned_now, || {
             storage
-                .get_llm_runtime_stats("30d", None)
+                .get_llm_runtime_stats("30d", None, None)
                 .expect("runtime stats")
         });
         assert!(
@@ -32557,7 +32568,7 @@ mod tests {
 
         let parent = with_pinned_query_now(pinned_now, || {
             storage
-                .get_llm_runtime_stats("30d", Some("parent_only"))
+                .get_llm_runtime_stats("30d", Some("parent_only"), None)
                 .expect("parent-only runtime stats")
         });
         assert!(

@@ -5453,9 +5453,10 @@ async fn get_batch_session_code_stats(
 async fn get_llm_runtime_stats(
     range: String,
     scope: Option<String>,
+    buckets: Option<u32>,
 ) -> Result<LlmRuntimeStats, String> {
     let storage = get_storage()?;
-    run_blocking(move || storage.get_llm_runtime_stats(&range, scope.as_deref()))
+    run_blocking(move || storage.get_llm_runtime_stats(&range, scope.as_deref(), buckets))
 }
 
 #[tauri::command]

@@ -6,13 +6,10 @@
 // same dimensions as the widget chart) and the six readout metrics share one
 // daily grid from [[useExploreSeries]], each rescaled onto a common plane.
 //
-// Two honesty rules carried over from the widget:
-//   - Units differ wildly (tokens vs hours vs lines), so series are rescaled
-//     per-series and the header states the rule in words. Raw values stay
-//     authoritative in the tooltip, panel totals, and endpoint labels.
-//   - Runtime has no daily backend source (its sparkline is a fixed 7-bucket
-//     grid), so its series is labelled avg/day rather than pretending to
-//     daily evidence. See the useExploreSeries header.
+// One honesty rule carried over from the widget: units differ wildly (tokens
+// vs hours vs lines), so series are rescaled per-series and the header states
+// the rule in words. Raw values stay authoritative in the tooltip, panel
+// totals, and endpoint labels.
 
 import { useEffect, useMemo, useState } from "react";
 import ExploreChart, {
@@ -64,7 +61,7 @@ interface MetricDef {
 /** Hues match the widget's --metric-* tokens. */
 const METRICS: MetricDef[] = [
   { id: "m:tokens", key: "tokens", label: "Tokens", color: "#f87171", format: formatTokenCount },
-  { id: "m:runtime", key: "runtime", label: "Runtime · avg/day", color: "#22d3ee", format: formatDurationSecs },
+  { id: "m:runtime", key: "runtime", label: "Runtime", color: "#22d3ee", format: formatDurationSecs },
   { id: "m:tokloc", key: "tokPerLoc", label: "Tok / LOC", color: "#a78bfa", format: (v) => formatNumber(Math.round(v)) },
   { id: "m:lochr", key: "locPerHour", label: "LOC / hr", color: "#f472b6", format: (v) => formatNumber(Math.round(v)) },
   { id: "m:locrunhr", key: "locPerRunHour", label: "LOC / run-hr", color: "#fbbf24", format: (v) => formatNumber(Math.round(v)) },

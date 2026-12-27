@@ -514,6 +514,19 @@ pub(crate) fn parse_claude_resets(data: &serde_json::Value) -> Vec<LimitReset> {
         .get("cedar_ember")
         .filter(|program| program.get("eligible").and_then(|v| v.as_bool()) == Some(true))
     else {
+        if data
+            .pointer("/cedar_ember/ineligible_reason")
+            .and_then(|v| v.as_str())
+            == Some("cli_version")
+        {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                log::warn!(
+                    "Claude usage API hides banked resets from {}: raise CLAUDE_CLI_VERSION_FLOOR",
+                    claude_user_agent()
+                );
+            });
+        }
         return Vec::new();
     };
     let next = program.get("next_grant_id").and_then(|v| v.as_str());

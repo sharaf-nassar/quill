@@ -448,13 +448,13 @@ const hookBreakdown: HookBreakdown[] = [
  * `useCodeInsights` relies on that to recover the prior window's active seconds
  * by prorating this sparkline. A shape that did not add up to the total would
  * make the same period read differently depending on which side of the
- * comparison it landed on. Seven buckets match the backend's fixed grid.
+ * comparison it landed on. Seven buckets match the backend's default grid.
  */
 const RUNTIME_SHAPE = [0.11, 0.14, 0.12, 0.17, 0.15, 0.18, 0.13];
 /** Active LLM seconds per day of window — about 7.3 hours of real work. */
 const RUNTIME_SECS_PER_DAY = 26_400;
 
-function llmRuntimeStats(range: string): LlmRuntimeStats {
+function llmRuntimeStats(range: string, buckets: number): LlmRuntimeStats {
   const windowMs = RANGE_DURATION_MS[range] ?? D;
   const days = windowMs / D;
   const totalRuntimeSecs = Math.round(days * RUNTIME_SECS_PER_DAY);
@@ -464,7 +464,9 @@ function llmRuntimeStats(range: string): LlmRuntimeStats {
     turn_count: turnCount,
     session_count: Math.max(1, Math.round(days * 13.7)),
     avg_per_turn_secs: Math.round(totalRuntimeSecs / turnCount),
-    sparkline: RUNTIME_SHAPE.map((share) => Math.round(totalRuntimeSecs * share)),
+    sparkline: Array.from({ length: buckets }, (_, index) =>
+      Math.round((totalRuntimeSecs * RUNTIME_SHAPE[index % 7] * 7) / buckets),
+    ),
   };
 }
 
@@ -2593,7 +2595,7 @@ const fixtures: Record<string, FixtureHandler> = {
   get_skill_breakdown: () => skillBreakdown,
   get_hook_breakdown: () => hookBreakdown,
   // stats
-  get_llm_runtime_stats: (args) => llmRuntimeStats(rangeArg(args)),
+  get_llm_runtime_stats: (args) => llmRuntimeStats(rangeArg(args), bucketsArg(args, 7)),
   // context savings
   get_context_savings_analytics: () => contextSavings,
   // session model analytics

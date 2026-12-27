@@ -7986,7 +7986,8 @@ impl SessionContext {
             }
             self.truncated |= message.truncated;
         }
-        // ponytail: at most 41 bounded messages; serialize to measure JSON escaping exactly.
+        // shortcut: re-serializes at most 41 bounded messages per trim to count JSON
+        // escaping exactly; track sizes incrementally if the window cap of 20 grows.
         while serde_json::to_vec(self)
             .expect("context is JSON serializable")
             .len()

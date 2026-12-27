@@ -173,7 +173,11 @@ Both are destructive against a live server.
   edits stale while CSS HMR kept working — indistinguishable from "the agent's
   fix did not apply."
 
-Recovery, no restart needed:
+Self-heal since 2026-12-27: the watchdog in `src/main.tsx` also re-checks when
+`<head>` changes, so a pruned `<style>` reloads the window once. It cannot fix
+the empty-transform case, because the reload fetches the same empty module.
+
+Recovery for that case, no restart needed:
 
 ```bash
 touch src/styles/index.css   # forces one clean re-transform; verify with the bare URL

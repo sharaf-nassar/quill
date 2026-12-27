@@ -207,6 +207,7 @@ enum WebCommand {
     GetLlmRuntimeStats {
         range: String,
         scope: Option<String>,
+        buckets: Option<u32>,
     },
     GetModelUsageOverview {
         range: String,
@@ -264,9 +265,11 @@ async fn dispatch(state: &WebServerState, command: WebCommand) -> Result<Value, 
             limit,
         } => encode(crate::get_hook_breakdown(range, provider, all_time, limit).await),
         WebCommand::GetHostBreakdown { range } => encode(crate::get_host_breakdown(range).await),
-        WebCommand::GetLlmRuntimeStats { range, scope } => {
-            encode(crate::get_llm_runtime_stats(range, scope).await)
-        }
+        WebCommand::GetLlmRuntimeStats {
+            range,
+            scope,
+            buckets,
+        } => encode(crate::get_llm_runtime_stats(range, scope, buckets).await),
         WebCommand::GetModelUsageOverview { range, provider } => encode(
             crate::get_model_usage_overview(range, provider)
                 .await

@@ -43,7 +43,8 @@ pub(crate) fn external_command(program: impl AsRef<std::ffi::OsStr>) -> std::pro
 
 /// Oldest Claude CLI version verified to receive banked limit resets; the usage
 /// API refuses 2.1.250 and older with `cli_version`.
-// ponytail: the floor ages; bump it when reset grants report `cli_version` again.
+// shortcut: the floor ages; raise it when the log says the usage API refused it
+// (see `parse_claude_resets`).
 const CLAUDE_CLI_VERSION_FLOOR: (u32, u32, u32) = (2, 1, 280);
 
 /// Claude Code's own API user agent. The usage API returns banked limit resets

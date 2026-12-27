@@ -6,12 +6,8 @@
 // return raw points (token history, code stats history) are re-bucketed onto
 // that grid client-side, the same way the widget's net-lines readout already
 // buckets code history. Sessions and projects come from `get_activity_series`
-// with one bucket per day on the identical window.
-//
-// Runtime is the one series without a daily source: `get_llm_runtime_stats`
-// answers a fixed 7-bucket sparkline for any range. Each bucket is spread
-// across its days as an average, and the series is labelled "avg/day" so a
-// 30d/90d line never pretends to daily evidence it does not have.
+// with one bucket per day on the identical window, and runtime from
+// `get_llm_runtime_stats` with the same per-day buckets.
 
 import { useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -37,7 +33,7 @@ export const EXPLORE_RANGE_DAYS: Record<ExploreRange, number> = {
 export interface ExploreMetricSeries {
   /** Total tokens per day across every provider and model. */
   tokens: number[];
-  /** Seconds of active LLM runtime per day (bucket average — see header). */
+  /** Seconds of active LLM runtime per day. */
   runtime: number[];
   /** Total tokens ÷ changed lines per day; 0 where no lines changed. */
   tokPerLoc: number[];
@@ -109,27 +105,12 @@ function assemble(
     netPerDay[index] += point.lines_added - point.lines_removed;
   }
 
-  // Spread each coarse runtime bucket over its days as a per-day average.
-  // ponytail: runtime sparkline is a fixed 7-bucket backend grid; a per-day
-  // backend series is the upgrade path if daily runtime evidence matters.
-  const buckets = runtime.sparkline;
-  const runtimePerDay = new Array<number>(days).fill(0);
-  if (buckets.length > 0) {
-    const daysPerBucket = days / buckets.length;
-    for (let day = 0; day < days; day += 1) {
-      const bucket = Math.min(
-        buckets.length - 1,
-        Math.floor((day * buckets.length) / days),
-      );
-      runtimePerDay[day] = (buckets[bucket] ?? 0) / daysPerBucket;
-    }
-  }
-
   const pad = (values: number[]) => {
     const out = values.slice(0, days);
     while (out.length < days) out.push(0);
     return out;
   };
+  const runtimePerDay = pad(runtime.sparkline);
 
   return {
     grid,
@@ -174,7 +155,10 @@ export function useExploreSeries(range: ExploreRange): ExploreSeriesResult {
           range,
           buckets: days,
         }),
-        invoke<LlmRuntimeStats>("get_llm_runtime_stats", { range }),
+        invoke<LlmRuntimeStats>("get_llm_runtime_stats", {
+          range,
+          buckets: days,
+        }),
         // A cached overview can predate this fetch. Reuse its exact daily grid.
         overviewRequest.then(({ generatedAt }) =>
           invoke<TokenDataPoint[]>("get_token_history", {

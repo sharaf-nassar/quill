@@ -134,7 +134,8 @@ struct LiveSession {
     // ponytail: every tool_result id is kept rather than only the spawning
     // ones, because a result can be folded before the spawn's `.meta.json` has
     // been read — filter against known spawn ids if a session's tool count ever
-    // makes this memory worth reclaiming.
+    // makes this memory worth reclaiming. Measured 2026-08-14 and not worth it
+    // then (quill-tcq7, specs/025-live-tracker-resolved-id-filter.md).
     resolved: HashSet<String>,
     /// Sub-agents this session has spawned, by the id their transcript is
     /// named for.
