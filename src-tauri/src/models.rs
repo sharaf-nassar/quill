@@ -525,7 +525,22 @@ pub struct UsageData {
     pub cpa_accounts: Vec<CpaAccountHealth>,
     #[serde(default)]
     pub cpa_pools: Vec<CpaPoolAggregate>,
+    /// Present while the Google provider is enabled and a sign-in is tracked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub google_sign_in: Option<GoogleSignIn>,
+    /// The last live read found the Google provider enabled but Pi holding no
+    /// sign-in for it. The widget then shows no Google row; Settings warns.
+    pub google_signed_out: bool,
     pub error: Option<String>,
+}
+
+/// When Pi's Google AI Ultra sign-in lapses. `exact` is false when Quill only
+/// observed a working token: the sign-in began earlier, outside Quill, so the
+/// time bounds the expiry from above.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct GoogleSignIn {
+    pub expires_at: String,
+    pub exact: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -970,6 +985,8 @@ pub struct RuntimeSettings {
     pub crash_reporting_enabled: bool,
     /// Install found releases unattended. Opt-in: it restarts Quill on its own.
     pub auto_update_enabled: bool,
+    /// How long before Pi's Google sign-in ends the titlebar starts warning.
+    pub google_sign_in_warning_hours: i64,
 }
 
 impl Default for RuntimeSettings {
@@ -980,6 +997,7 @@ impl Default for RuntimeSettings {
             always_on_top: false,
             crash_reporting_enabled: false,
             auto_update_enabled: false,
+            google_sign_in_warning_hours: 24,
         }
     }
 }

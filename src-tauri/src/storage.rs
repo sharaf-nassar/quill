@@ -15777,7 +15777,10 @@ impl Storage {
         all_time: bool,
         limit: Option<i32>,
     ) -> Result<Vec<SkillBreakdown>, String> {
-        if provider == Some(IntegrationProvider::MiniMax) {
+        if matches!(
+            provider,
+            Some(IntegrationProvider::Google | IntegrationProvider::MiniMax)
+        ) {
             return Ok(Vec::new());
         }
 
@@ -15852,7 +15855,10 @@ impl Storage {
         all_time: bool,
         limit: Option<i32>,
     ) -> Result<Vec<crate::models::HookBreakdown>, String> {
-        if provider == Some(IntegrationProvider::MiniMax) {
+        if matches!(
+            provider,
+            Some(IntegrationProvider::Google | IntegrationProvider::MiniMax)
+        ) {
             return Ok(Vec::new());
         }
 
@@ -15943,7 +15949,10 @@ impl Storage {
         all_time: bool,
         limit: Option<i32>,
     ) -> Result<Vec<SkillProjectBreakdown>, String> {
-        if provider == Some(IntegrationProvider::MiniMax) {
+        if matches!(
+            provider,
+            Some(IntegrationProvider::Google | IntegrationProvider::MiniMax)
+        ) {
             return Ok(Vec::new());
         }
 
@@ -17901,6 +17910,7 @@ impl Storage {
                 IntegrationProvider::Codex => 6.0 * 60.0 * 60.0,
                 IntegrationProvider::Claude
                 | IntegrationProvider::Pi
+                | IntegrationProvider::Google
                 | IntegrationProvider::MiniMax => 600.0,
             };
             let mut statement = tx

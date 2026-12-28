@@ -2091,7 +2091,9 @@ fn resolve_native_identity(
             TranscriptRecordDiagnostics::default(),
         ),
         IntegrationProvider::Pi => unreachable!("Pi identity uses owned header/tracking entries"),
-        IntegrationProvider::MiniMax => unreachable!("MiniMax has no retained analytics"),
+        IntegrationProvider::Google | IntegrationProvider::MiniMax => {
+            unreachable!("Google and MiniMax have no retained analytics")
+        }
     };
     // A retained-layout disagreement is one anomalous fact about an otherwise
     // usable source, so it is counted rather than discarding every row.

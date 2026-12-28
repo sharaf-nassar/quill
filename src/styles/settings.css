@@ -990,3 +990,9 @@
 .settings-empty--error {
   color: var(--meter-red);
 }
+
+/* A setting left unfinished, such as a provider enabled but not signed in:
+   actionable, so caution amber rather than error red. */
+.settings-row-warning {
+  color: var(--meter-amber);
+}

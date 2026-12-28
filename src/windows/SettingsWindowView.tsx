@@ -35,7 +35,11 @@ function SettingsWindowView({
           <GeneralTab runtime={runtime} />
         )}
         {active === "integrations" && (
-          <IntegrationsTab integrations={integrations} features={features} />
+          <IntegrationsTab
+            integrations={integrations}
+            features={features}
+            runtime={runtime}
+          />
         )}
         {active === "context" && (
           <ContextTab integrations={integrations} features={features} />

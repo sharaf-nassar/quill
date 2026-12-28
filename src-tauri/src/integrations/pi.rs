@@ -759,7 +759,7 @@ fn provider_root() -> PathBuf {
     quill_config_dir().join("pi")
 }
 
-fn configured_config_dir() -> Result<PathBuf, String> {
+pub(crate) fn configured_config_dir() -> Result<PathBuf, String> {
     let path = match std::env::var_os(CONFIG_DIR_ENV) {
         Some(value) if value.is_empty() => {
             return Err(format!("{CONFIG_DIR_ENV} is set but empty"));

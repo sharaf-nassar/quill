@@ -12,7 +12,7 @@ Claude rows show exactly the windows the account's usage data returns; Quill nev
 
 When a bucket's `resets_at` has passed, the cell renders as stale — muted percentage and a neutral slate bar — so bygone utilization never reads as a live severity. Direct rows exclude it from their nearest reset; a dated CPA window keeps a neutral `now` reset while a missing reset renders a dash.
 
-Without CPA configured, Claude rows come from the Anthropic OAuth usage API, with Pi's short-lived Anthropic bearer as a fallback when Pi is enabled. Codex rows come from `codex app-server` `account/rateLimits/read`, then Pi's short-lived `openai-codex` bearer and the ChatGPT WHAM usage API when Pi is enabled, with transcript `token_count` data as the final compatibility fallback. Transcript measurements trigger the cached-data state, keep the event time for the Codex indicator, and never enter live usage history. MiniMax rows come from the MiniMax coding plan API at `api.minimax.io`. A configured CPA connection becomes the exclusive live usage source, suppressing every native provider request until disconnected. MiniMax is a service-only provider that requires an API key (stored in SQLite) rather than a local CLI; its rows keep the plan-level bucket filter (M\*, coding-plan-search, coding-plan-vlm) because the per-model long tail does not fit a 360px row. The backend can keep serving cached rows for a provider whose live poll fails so other providers do not blank the band. Its in-memory usage cache is keyed only by provider identity and enabled state so transient detection churn does not dislodge a fresh snapshot. Claude reuses recently persisted snapshots across window reopens and app restarts, and a 429 response arms a short-lived rate-limit cooldown so Quill serves the last snapshot without retrying the live endpoint on every remount.
+Without CPA configured, Claude rows come from the Anthropic OAuth usage API, with Pi's short-lived Anthropic bearer as a fallback when Pi is enabled. Codex rows come from `codex app-server` `account/rateLimits/read`, then Pi's short-lived `openai-codex` bearer and the ChatGPT WHAM usage API when Pi is enabled, with transcript `token_count` data as the final compatibility fallback. Transcript measurements trigger the cached-data state, keep the event time for the Codex indicator, and never enter live usage history. MiniMax rows come from the MiniMax coding plan API at `api.minimax.io`. A configured CPA connection becomes the exclusive live usage source for Claude, Codex, and MiniMax, suppressing those native requests until disconnected. The Google row is the [[features#Features#Live Usage View#Google AI Ultra Allowance]], which has no CPA source and keeps its own read. MiniMax is a service-only provider that requires an API key (stored in SQLite) rather than a local CLI; its rows keep the plan-level bucket filter (M\*, coding-plan-search, coding-plan-vlm) because the per-model long tail does not fit a 360px row. The backend can keep serving cached rows for a provider whose live poll fails so other providers do not blank the band. Its in-memory usage cache is keyed only by provider identity and enabled state so transient detection churn does not dislodge a fresh snapshot. Claude reuses recently persisted snapshots across window reopens and app restarts, and a 429 response arms a short-lived rate-limit cooldown so Quill serves the last snapshot without retrying the live endpoint on every remount.
 
 The right end of the widget's LIMITS header carries the manual [[src-tauri/src/lib.rs#refresh_usage_data]] freshness control. It bypasses the process and Claude persisted-snapshot freshness guards so an operator can request current live data, while preserving rate-limit and network cooldowns that protect providers from repeated failed calls.
 
@@ -21,6 +21,44 @@ Because a cached snapshot can go stale while the cooldown holds, degraded reads 
 Transport failures (DNS, connect refused, pre-response timeout) on either Claude or MiniMax write a per-provider network cooldown computed by [[src-tauri/src/lib.rs#compute_network_backoff]] — half-jitter exponential, 60-second base, 30-minute cap, doubled per consecutive failure. While the cooldown is active, the backend short-circuits both polling paths — the frontend `setInterval`-triggered IPC and the backend `tokio` loop — and serves cached rows without making a live HTTP request. (The frontend's `setInterval` keeps firing every 3 minutes regardless; it does not know about the cooldown, but the IPC roundtrip is cheap and returns immediately from cache.) On any successful fetch the cooldown timestamps and consecutive-failure counter clear. The fast offline signal itself comes from the shared [[src-tauri/src/config.rs#http_client]], which sets a 5-second connect timeout and a 15-second overall timeout so reqwest never hangs indefinitely on a dead network.
 
 A provider with no live buckets still gets a row stating why: `SETUP` in amber when the failure is actionable (a `config`/`auth` provider error or an unfinished install) and `UNAVAILABLE` in slate otherwise. Codex reset countdowns are derived from the direct app-server rate-limit response, which also exposes model-specific windows such as Codex Spark; a finite Codex credit balance rides the same row.
+
+### Google AI Ultra Allowance
+
+The Google provider tracks the monthly Gemini allowance of a Google AI Ultra plan, signed in and read through Pi's CLI.
+
+Google approves this plan's sign-in per app, and Quill has no approved client, so [[src-tauri/src/integrations/google.rs]] is a service provider backed by Pi: it is detected when the Pi CLI resolves, installs nothing, and does not need Quill's Pi integration enabled. Its status persists under `integration.provider.google.v1`, beside Pi's key, so the legacy provider list stays readable by older builds.
+
+While Google is enabled, each usage poll asks Pi for a short-lived `google-ai-ultra` bearer and reads `GET generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota`. [[src-tauri/src/fetcher.rs#parse_google_ai_ultra_usage]] turns `remainingPercentage` and `resetTime` into one `google` bucket, `google_ai_ultra_month`, with utilization `100 - remaining`. The allowance is one pool shared by every plan model and every connected app, so the response's per-model `modelUsages` shares are not shown. Proto3 JSON omits zeros: a dated body without a percentage is a spent allowance, and an empty body is a failed read.
+
+A failed read serves the last stored bucket under the cached sync state. The read runs beside a configured CPA connection, because CPA has no source for this plan. It has no failure cooldown. The polls also keep Pi's hourly access token fresh; nothing extends the 7-day sign-in except signing in again.
+
+Readings enter `usage_snapshots` like any live bucket. The tray indicator has no slot for a monthly window and shows nothing for Google. The row uses the violet shared by additional provider families.
+
+#### Signed out
+
+When Pi holds no Google sign-in, the widget shows nothing for the enabled provider and the Settings window carries the warning.
+
+Pi cannot produce a token when the plan was never connected, was signed out in Pi, or is past Google's 7-day limit. The poll then sets `UsageData.google_signed_out`, clears the tracked sign-in, and reports no bucket and no provider error: this is a setting to finish, not a failed read, so the Limits band has no Google row and its sync control is unaffected. A cold-cache read also withholds the stored Google bucket while no sign-in is tracked, so a number from an ended sign-in cannot reappear after a restart. The Integrations tab reads the flag and marks the Google provider in amber, as described in [[frontend#Frontend#Components#Integration and context settings]].
+
+[[src-tauri/src/integrations/google.rs#watch_pi_credentials]] watches Pi's `auth.json` for change events, without reading it, so a sign-in or sign-out made in Pi reaches the widget in about a second instead of at the next poll. [[src-tauri/src/lib.rs#watch_google_sign_in]] debounces the events, refreshes usage only while Google is enabled, and discards the events its own read can cause when Pi refreshes a token. The watch starts once at launch and is skipped when Pi's config directory cannot be resolved.
+
+#### Sign-in from Quill
+
+The Integrations tab's Google sign-in row runs Pi's own `pi auth login google-ai-ultra`, so Pi opens the browser, receives the callback, and stores the credential.
+
+Pi refuses an account sign-in without a terminal, so [[src-tauri/src/integrations/google.rs#sign_in]] gives the child a pseudo-terminal on Linux and macOS; other platforms return the command to run by hand. Quill never parses the sign-in URL or touches the credential: it waits for Pi's exit code, bounded at 11 minutes, one minute past Pi's own callback wait. A failed sign-in surfaces Pi's last terminal line with control sequences stripped. [[src-tauri/src/lib.rs#cancel_google_sign_in]] kills only the Pi process, never its process group, because the browser Pi opened may belong to that group. A new sign-in request supersedes one still waiting. Success forces a usage refresh.
+
+The row shows Google's notice that requests on the plan follow the Unpaid Services terms, and that each sign-in lasts 7 days. The widget's [[frontend#Frontend#Components#Widget Limits Band#Google Sign-in Key]] starts the same sign-in from the Google row.
+
+#### Sign-in expiry
+
+Quill tracks when Pi's Google sign-in began, so the widget can say when the 7-day limit ends it.
+
+[[src-tauri/src/integrations/google.rs#sign_in_expiry]] reads one record, `integration.google.sign_in.v1`, holding a start time and whether it is exact, and reports start plus seven days as `UsageData.google_sign_in` while the provider is enabled. A sign-in run from Quill writes an exact start. A poll that sees a working token with no unexpired record writes the current time as inexact: the sign-in began earlier, outside Quill, so that time only bounds the expiry from above. A poll that finds no token deletes the record, as does disabling the provider. A sign-in renewed inside Pi while an older record is still live is not noticed until that record's expiry passes.
+
+The hourly access token is not shown: every poll already has Pi refresh it. Only a new browser consent extends the sign-in, so the widget's refresh action is a new sign-in.
+
+The titlebar's [[frontend#Frontend#Main Window Layout#Component Tree#Google Sign-in Warning]] uses the same expiry to warn ahead of the end. Its lead time is the `google_sign_in_warning_hours` runtime setting (`integration.google.sign_in_warning_hours`, default 24, clamped to 1–168).
 
 ### Limit Resets
 
@@ -94,7 +132,7 @@ Runtime-only accounts participate in health counts and aggregate math exactly li
 
 ### CPA Poll Scheduling
 
-CPA window polling is connection-scoped, capped, staggered, and exclusive of native usage in live and cached views.
+CPA window polling is connection-scoped, capped, staggered, and exclusive of native Claude, Codex, and MiniMax usage in live and cached views.
 
 [[src-tauri/src/cpa/poll.rs#poll_account_snapshots]] maps the complete inventory before scheduling. Up to 16 eligible accounts, oldest attempt first, launch 250ms apart with at most three active requests. Per-account failures preserve original observations with typed degraded state and retry deadlines. Management 401/403 stops automatic and forced retries until explicit reconnect, including across restarts.
 
@@ -104,7 +142,7 @@ Each configured CPA phase logs `cpa_phase_ms` so its real-pool duration can be c
 
 #### Native source exclusivity
 
-A configured CPA connection yields no native polling candidates; without CPA, every enabled provider remains eligible for direct usage polling.
+A configured CPA connection leaves Google as the only native polling candidate, for its AI Ultra allowance; without CPA, every enabled provider remains eligible for direct usage polling.
 
 #### Quota readability scheduling
 
@@ -340,7 +378,7 @@ Single global toggle that injects a managed instruction block into every enabled
 
 Brevity is one of the [[features#Settings Window#Integration Features]] flags (`feature.brevity.enabled`) surfaced inside the [[features#Settings Window]]'s Context tab.
 
-[[src-tauri/src/integrations/manager.rs#set_brevity_enabled]] persists the flag and routes through `set_feature_flag`, which calls `apply_features_to_enabled_providers` to reinstall every enabled Claude/Codex provider and then runs `sync_brevity_blocks` to write or strip a `<!-- quill-managed:brevity:start --> ... <!-- quill-managed:brevity:end -->` block in each provider's primary agent file (`~/.claude/CLAUDE.md` for Claude Code, `~/.codex/AGENTS.md` for Codex). The block describes the caveman compression style and lists what the assistant must preserve verbatim: code blocks, inline code, URLs, file paths, command names, library and proper-noun names, numbers, env vars, and markdown structure. Disabling strips just the managed block while leaving the rest of the file intact. Newly-enabled providers inherit the current global setting through `confirm_enable_with_key`, which calls the same sync helper after install; disabling a provider strips that provider's block via `confirm_disable`.
+[[src-tauri/src/integrations/manager.rs#set_brevity_enabled]] persists the flag and routes through `set_feature_flag`, which calls `apply_features_to_enabled_providers` to reinstall every enabled Claude/Codex provider and then runs `sync_brevity_blocks` to write or strip a `<!-- quill-managed:brevity:start --> ... <!-- quill-managed:brevity:end -->` block in each provider's primary agent file (`~/.claude/CLAUDE.md` for Claude Code, `~/.codex/AGENTS.md` for Codex). The block describes the caveman compression style and lists what the assistant must preserve verbatim: code blocks, inline code, URLs, file paths, command names, library and proper-noun names, numbers, env vars, and markdown structure. Disabling strips just the managed block while leaving the rest of the file intact. Newly-enabled providers inherit the current global setting through `confirm_enable_with_key`, which calls the same sync helper after install; disabling a provider strips that provider's block via `confirm_disable`. Both sync only when the toggled provider is Claude, Codex, or Pi ([[src-tauri/src/integrations/manager.rs#owns_instruction_files]]): Google and MiniMax deploy nothing, so toggling one never rewrites an instruction file, which would otherwise strip a block written by another Quill profile whose brevity setting differs.
 
 ### Migration
 
@@ -562,7 +600,7 @@ An exact bcrypt hash shape is rejected before any CPA request with safe recovery
 
 [[src-tauri/src/lib.rs#get_cpa_connection_status]] returns only URL and configured state, never the key. Connect and [[src-tauri/src/lib.rs#clear_cpa_connection]] hold the shared usage-refresh lock before storage mutations through cache invalidation. URL/key updates and cleanup use one SQLite transaction. Disconnect removes connection settings, all `usage.cpa.*` runtime rows, raw CPA snapshots, and `cpa/%` hourly aggregates without touching direct history. Endpoint replacement purges old CPA history; same-endpoint reconnect preserves analytics but resets runtime/auth suppression.
 
-While CPA is configured, LIMITS uses CPA exclusively and suppresses direct provider usage polling. Disconnecting CPA restores polling for every enabled native provider.
+While CPA is configured, LIMITS uses CPA exclusively for Claude, Codex, and MiniMax and suppresses their direct usage polling. Disconnecting CPA restores polling for every enabled native provider.
 
 #### Typed safe connect failures
 

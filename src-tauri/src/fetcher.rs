@@ -295,6 +295,8 @@ const CLAUDE_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const CODEX_USER_AGENT: &str = "codex_cli_rs/0.76.0";
 const MINIMAX_USAGE_URL: &str = "https://api.minimax.io/v1/api/openplatform/coding_plan/remains";
+const GOOGLE_AI_ULTRA_USAGE_URL: &str =
+    "https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota";
 
 // Flat top-level usage keys. `five_hour`, `seven_day`, and `extra_usage` are
 // still populated. The per-model weekly keys (`seven_day_sonnet`/`_opus`/
@@ -1419,6 +1421,64 @@ pub async fn fetch_codex_usage(pi_oauth_fallback: bool) -> Result<CodexUsage, St
                 "Codex usage fetch failed via app-server ({direct_error}) and transcript fallback ({fallback_error})."
             ),
         })
+}
+
+// --- Google AI Ultra usage (Pi sign-in) ---
+
+/// The plan's monthly third-party allowance is one pool shared by every plan
+/// model and connected app, so it is a single bucket. Proto3 JSON omits zero
+/// values: a dated body without `remainingPercentage` is a spent allowance,
+/// while an empty body carries no reading.
+// @lat: [[features#Features#Live Usage View#Google AI Ultra Allowance]]
+pub(crate) fn parse_google_ai_ultra_usage(data: &serde_json::Value) -> Option<UsageBucket> {
+    let resets_at = data.get("resetTime").and_then(parse_resets_at);
+    let remaining = match data.get("remainingPercentage") {
+        Some(value) => value.as_f64().filter(|remaining| remaining.is_finite())?,
+        None if resets_at.is_some() => 0.0,
+        None => return None,
+    };
+    Some(UsageBucket {
+        provider: IntegrationProvider::Google,
+        key: "google_ai_ultra_month".into(),
+        label: "Google AI Ultra · Month".into(),
+        utilization: (100.0 - remaining).clamp(0.0, 100.0),
+        resets_at,
+        sort_order: 0,
+        source: Default::default(),
+        account_id: None,
+        account_label: None,
+    })
+}
+
+/// `Ok(None)` when Pi cannot produce a token, which means the plan needs a
+/// sign-in: never connected, signed out, or past Google's 7-day limit.
+// shortcut: an offline refresh of an expired token also reads as signed out
+// until the next poll; ask `pi auth check` if that misreport matters.
+pub async fn fetch_google_ai_ultra_usage() -> Result<Option<UsageBucket>, String> {
+    let provider = crate::integrations::google::PI_PROVIDER;
+    let Ok(token) = crate::integrations::pi::oauth_bearer_token(provider).await else {
+        return Ok(None);
+    };
+    let response = http_client()
+        .get(GOOGLE_AI_ULTRA_USAGE_URL)
+        .header("Accept", "application/json")
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .map_err(|error| format!("Google AI Ultra usage request failed: {error}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Google AI Ultra usage API returned {}",
+            response.status()
+        ));
+    }
+    let payload = response
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|error| format!("Google AI Ultra usage parse failed: {error}"))?;
+    parse_google_ai_ultra_usage(&payload)
+        .map(Some)
+        .ok_or_else(|| "Google AI Ultra usage API returned no allowance reading".to_string())
 }
 
 // --- MiniMax usage ---

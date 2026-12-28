@@ -444,7 +444,7 @@ Host commands use [[src-tauri/src/config.rs#external_command]]. On Linux with `A
 
 ## Shared Outbound HTTP Client
 
-[[src-tauri/src/config.rs#http_client]] is the single `reqwest::Client` instance shared by every outbound HTTP call the app makes: live usage polling against the Anthropic OAuth, ChatGPT WHAM, and MiniMax coding-plan APIs in [[src-tauri/src/fetcher.rs]], and GitHub release lookups in [[src-tauri/src/releases.rs]].
+[[src-tauri/src/config.rs#http_client]] is the single `reqwest::Client` instance shared by every outbound HTTP call the app makes: live usage polling against the Anthropic OAuth, ChatGPT WHAM, Google per-user-quota, and MiniMax coding-plan APIs in [[src-tauri/src/fetcher.rs]], and GitHub release lookups in [[src-tauri/src/releases.rs]].
 
 Direct Claude limit-reset claims in [[src-tauri/src/fetcher.rs#claim_claude_reset]] use the same client for their profile read and claim, so a dead network fails them on the same deadlines.
 

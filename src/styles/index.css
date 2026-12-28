@@ -1462,7 +1462,8 @@ html[data-view="migration"] #root {
   background: var(--provider-codex);
 }
 
-.wg-limits-swatch[data-provider="mini_max"] {
+.wg-limits-swatch[data-provider="mini_max"],
+.wg-limits-swatch[data-provider="google"] {
   background: var(--provider-minimax);
 }
 
@@ -1662,6 +1663,169 @@ html[data-view="migration"] #root {
 .wg-limits-reset[data-severity="critical"] {
   color: var(--meter-red);
   font-weight: 600;
+}
+
+/* The Google row's end-of-line readout is also its sign-in key. Open, the
+   key is the card's tab, as the reset line is for its list: the card's
+   raised surface and hairline, open at the bottom and painted over the
+   card's top border, so key and card read as one shape anchored where the
+   pointer is. Nothing sits between them, so the pointer crosses freely. */
+.wg-signin {
+  position: relative;
+  margin-left: auto;
+}
+
+/* The transparent hairline holds the box still when the tab draws it. */
+.wg-signin-key {
+  margin: -3px -5px;
+  padding: 2px 4px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color 0.12s ease;
+}
+
+.wg-signin-key:hover {
+  background: var(--hover);
+}
+
+.wg-signin-key[aria-expanded="true"] {
+  position: relative;
+  z-index: 7;
+  padding-bottom: 3px;
+  border-color: var(--line);
+  border-bottom-width: 0;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  background: #1b212b;
+  /* Snap open: a fading tab would let the card's top border show through. */
+  transition: none;
+}
+
+/* A meter for the sign-in, in the row's own anatomy: label and figure, the
+   bar of the 7 days spent, then the date and the one action on the right.
+   Square at the corner it shares with the tab, and 1px under the tab's open
+   bottom so the tab covers the shared border. */
+.wg-signin-pop {
+  position: absolute;
+  top: calc(100% + 2px);
+  right: -5px;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-md);
+  width: max-content;
+  min-width: 232px;
+  max-width: min(292px, calc(100vw - 32px));
+  padding: var(--space-lg) var(--space-xl);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg) 0 var(--radius-lg) var(--radius-lg);
+  background: #1b212b;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
+  text-align: left;
+  white-space: normal;
+}
+
+/* The figure's 15px line holds the row, so a word in its place does not
+   change the card's height. */
+.wg-signin-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2xl);
+  min-height: 15px;
+}
+
+.wg-signin-eyebrow {
+  color: var(--label);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  line-height: 1;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.wg-signin-figure,
+.wg-signin-word {
+  color: var(--text-hi);
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.wg-signin-figure {
+  font-size: 15px;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* A word in the figure's place sits a step down, so it reads as a state. */
+.wg-signin-word {
+  font-size: 12px;
+}
+
+/* Under a day left: an actionable setup state, so amber. */
+.wg-signin-figure[data-urgent],
+.wg-signin-word[data-urgent] {
+  color: var(--meter-amber);
+}
+
+.wg-signin-unit {
+  color: var(--label);
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+.wg-signin-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xl);
+  min-height: 21px;
+}
+
+.wg-signin-caption {
+  min-width: 0;
+  color: var(--label);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* A failed sign-in is an actionable setup state, so amber, never red. */
+.wg-signin-caption[role="alert"] {
+  color: var(--meter-amber);
+}
+
+/* The hairline action key the band header's Explore key already uses. */
+.wg-signin-act {
+  flex: none;
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 9px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  line-height: 1;
+  text-transform: uppercase;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 0.12s ease,
+    background-color 0.12s ease;
+}
+
+.wg-signin-act:hover {
+  background: var(--hover);
+  color: var(--text-hi);
 }
 
 /* A CPA pool is the provider's authoritative row while it exists. The row
@@ -2526,6 +2690,18 @@ html[data-view="migration"] #root {
   .wg-shell--web .wg-resets-line[aria-expanded="true"]::before {
     content: none;
   }
+
+  /* The sign-in key is about 34x14px; grown to a 44px square that reaches
+     no other control, and dropped while its popover hangs beneath it. */
+  .wg-shell--web .wg-signin-key {
+    position: relative;
+  }
+
+  .wg-shell--web .wg-signin-key:not([aria-expanded="true"])::before {
+    content: "";
+    position: absolute;
+    inset: -15px -5px;
+  }
 }
 
 .wg-tb-brand {
@@ -2553,6 +2729,7 @@ html[data-view="migration"] #root {
 .wg-tb-center {
   display: flex;
   justify-content: center;
+  gap: var(--space-sm);
   min-width: 0;
 }
 
@@ -2593,6 +2770,47 @@ html[data-view="migration"] #root {
 }
 
 .wg-update:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* Google sign-in warning — the update button's geometry in caution amber,
+   because a sign-in about to end is an actionable setup state. Hairline
+   only, like the update invitation; beside one it folds to its icon. */
+.wg-tb-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 var(--space-lg);
+  border: 1px solid rgba(251, 191, 36, 0.3);
+  border-radius: var(--radius-md);
+  background: rgba(251, 191, 36, 0.1);
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--meter-amber);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.wg-tb-warn[data-compact] {
+  justify-content: center;
+  width: 22px;
+  padding: 0;
+}
+
+.wg-tb-warn:hover:not(:disabled) {
+  background: rgba(251, 191, 36, 0.16);
+  border-color: rgba(251, 191, 36, 0.45);
+}
+
+.wg-tb-warn:disabled {
   opacity: 0.55;
   cursor: default;
 }

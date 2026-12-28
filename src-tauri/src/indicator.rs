@@ -12,6 +12,7 @@ fn provider_label(provider: IntegrationProvider) -> &'static str {
         IntegrationProvider::Claude => "Claude",
         IntegrationProvider::Codex => "Codex",
         IntegrationProvider::Pi => "Pi",
+        IntegrationProvider::Google => "Google",
         IntegrationProvider::MiniMax => "MiniMax",
     }
 }
@@ -97,7 +98,8 @@ fn resolve_metrics_for_provider(
     match provider {
         IntegrationProvider::Claude => resolve_claude_metrics(buckets),
         IntegrationProvider::Codex => resolve_codex_metrics(buckets),
-        IntegrationProvider::Pi => (None, None),
+        // A monthly allowance fits neither the short nor the weekly slot.
+        IntegrationProvider::Pi | IntegrationProvider::Google => (None, None),
         IntegrationProvider::MiniMax => resolve_minimax_metrics(buckets),
     }
 }

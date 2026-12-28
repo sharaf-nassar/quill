@@ -9,6 +9,7 @@ export const RUNTIME_SETTINGS_DEFAULTS: RuntimeSettings = {
   alwaysOnTop: false,
   crashReportingEnabled: false,
   autoUpdateEnabled: false,
+  googleSignInWarningHours: 24,
 };
 
 export interface UseRuntimeSettingsResult {

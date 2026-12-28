@@ -1,7 +1,16 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import type {
   CpaAccountHealth,
   CpaPoolAggregate,
+  GoogleSignIn,
   IntegrationProvider,
   LimitReset,
   ProviderStatus,
@@ -10,6 +19,7 @@ import type {
   UsageProviderError,
   UsageSource,
 } from "../../types";
+import type { GoogleSignInActions } from "../../hooks/useGoogleSignIn";
 import { providerLabel } from "../../utils/providers";
 import ConfirmDialog from "../ConfirmDialog";
 
@@ -32,6 +42,11 @@ type LimitWindowKind = "five-hour" | "seven-day" | "fable";
 type LimitsSyncState = "live" | "offline" | "paused" | "cached" | "idle";
 
 const TICK_MS = 10_000;
+const DAY_MS = 86_400_000;
+const LEAVE_GRACE_MS = 150;
+// Google ends this plan's sign-in seven days after consent; the backend adds
+// the same span to the start it tracked.
+const GOOGLE_SIGN_IN_MS = 7 * DAY_MS;
 const MAX_VISIBLE_ACCOUNTS = 6;
 const CPA_PROVIDERS: readonly CpaProvider[] = ["claude", "codex"];
 const PRIMARY_MINIMAX_MODELS = ["M*", "coding-plan-search", "coding-plan-vlm"];
@@ -196,7 +211,7 @@ function msUntil(resetsAt: string | null, nowMs: number): number | null {
   return parsed - nowMs;
 }
 
-function formatCountdown(remainingMs: number): string {
+export function formatCountdown(remainingMs: number): string {
   const totalSeconds = Math.floor(remainingMs / 1000);
   if (totalSeconds <= 0) return "now";
   const days = Math.floor(totalSeconds / 86_400);
@@ -505,7 +520,14 @@ function directRows(
 ): LimitsRow[] {
   const loaded = data !== null;
   return statuses
-    .filter((status) => status.enabled && status.provider !== "pi")
+    .filter(
+      (status) =>
+        status.enabled &&
+        status.provider !== "pi" &&
+        // Signed out of Google in Pi is a setting to finish, which Settings
+        // reports; the band shows no row for it.
+        !(status.provider === "google" && data?.google_signed_out),
+    )
     .map((status) => {
       const cells = directCells(status.provider, data?.buckets ?? [], nowMs);
       const providerError =
@@ -895,12 +917,188 @@ function ResetSummary({
   );
 }
 
+/** The Google sign-in as the Limits band drives it. */
+interface GoogleSignInControl {
+  expiry: GoogleSignIn | null;
+  busy: boolean;
+  error: string | null;
+  /** Absent on the read-only browser monitor. */
+  start?: () => void;
+  cancel?: () => void;
+}
+
+/**
+ * The Google row's end-of-line readout doubles as the sign-in key: hovering or
+ * focusing it shows when Pi's sign-in lapses and offers a new one. Only a new
+ * browser consent extends the sign-in, so that is what the key starts.
+ */
+// @lat: [[frontend#Frontend#Components#Widget Limits Band#Google Sign-in Key]]
+function GoogleSignInKey({
+  row,
+  control,
+  nowMs,
+}: {
+  row: LimitsRow;
+  control: GoogleSignInControl;
+  nowMs: number;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLSpanElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const leaveTimer = useRef<number | undefined>(undefined);
+  const popId = useId();
+
+  useEffect(() => () => window.clearTimeout(leaveTimer.current), []);
+
+  // Touch has no hover to end, and Escape must work wherever focus sits.
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = (event: Event) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      // Move focus off the popover before it unmounts, and only when the
+      // popover held it: a focus arriving from outside reopens the popover.
+      if (rootRef.current?.contains(document.activeElement)) {
+        triggerRef.current?.focus();
+      }
+      setOpen(false);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open]);
+
+  const expiresMs = control.expiry ? Date.parse(control.expiry.expires_at) : NaN;
+  const remainingMs = expiresMs - nowMs;
+  const exact = control.expiry?.exact ?? false;
+
+  // The card is a meter for the sign-in, built like the row above it: a
+  // label and a figure, a bar of the 7 days spent, then the date and the one
+  // action. A word stands in for the figure when there is no time to show.
+  let figure: ReactNode = null;
+  let word = "Not tracked";
+  let caption = "Sign in again to start the clock";
+  let sentence = "Sign-in expiry not tracked.";
+  let spent = 0;
+  let urgent = false;
+  if (remainingMs > 0) {
+    figure = (
+      <>
+        {!exact && <span className="wg-signin-unit">up to </span>}
+        {formatCountdown(remainingMs)}
+        <span className="wg-signin-unit"> left</span>
+      </>
+    );
+    caption = `Expires ${exact ? "" : "by "}${formatExpiry(expiresMs).time}`;
+    sentence = `Sign-in expires ${exact ? "" : "by "}${formatExpiry(expiresMs).full}, ${
+      exact ? "" : "up to "
+    }${accessibleCountdown(remainingMs)} left.`;
+    spent = Math.max(0, Math.min(1 - remainingMs / GOOGLE_SIGN_IN_MS, 1));
+    urgent = remainingMs < DAY_MS;
+  }
+  if (control.busy) {
+    figure = null;
+    word = "Waiting";
+    caption = "Finish in your browser";
+    sentence = "Waiting for you to finish signing in to Google in your browser.";
+  }
+  const failed = !control.busy && control.error !== null;
+
+  return (
+    <span
+      className="wg-signin"
+      ref={rootRef}
+      onPointerEnter={(event) => {
+        if (event.pointerType !== "mouse") return;
+        window.clearTimeout(leaveTimer.current);
+        setOpen(true);
+      }}
+      onPointerLeave={(event) => {
+        if (event.pointerType !== "mouse") return;
+        // Opening is instant; closing waits a beat so a diagonal move from
+        // the narrow key to the popover does not drop it on the way.
+        window.clearTimeout(leaveTimer.current);
+        leaveTimer.current = window.setTimeout(() => setOpen(false), LEAVE_GRACE_MS);
+      }}
+      onBlur={(event) => {
+        if (!rootRef.current?.contains(event.relatedTarget)) setOpen(false);
+      }}
+    >
+      <button
+        ref={triggerRef}
+        type="button"
+        className="wg-limits-reset wg-signin-key"
+        data-severity={row.resetSeverity}
+        aria-expanded={open}
+        aria-controls={open ? popId : undefined}
+        aria-label={`Google sign-in. ${sentence}`}
+        onFocus={(event) => {
+          if (!rootRef.current?.contains(event.relatedTarget)) setOpen(true);
+        }}
+        onClick={() => setOpen(true)}
+      >
+        {row.resetText ?? "—"}
+      </button>
+      {open && (
+        <span className="wg-signin-pop" id={popId} role="group" aria-label="Google sign-in">
+          <span className="wg-signin-head">
+            <span className="wg-signin-eyebrow">Google sign-in</span>
+            {figure ? (
+              <span className="wg-signin-figure" data-urgent={urgent || undefined}>
+                {figure}
+              </span>
+            ) : (
+              <span className="wg-signin-word" data-urgent={urgent || undefined}>
+                {word}
+              </span>
+            )}
+          </span>
+          <span
+            className="wg-bar"
+            data-severity={urgent ? "caution" : undefined}
+            aria-hidden="true"
+          >
+            <span className="wg-bar-fill" style={{ width: `${spent * 100}%` }} />
+          </span>
+          <span className="wg-signin-foot">
+            {failed ? (
+              <span className="wg-signin-caption" role="alert">
+                {control.error}
+              </span>
+            ) : (
+              <span className="wg-signin-caption">{caption}</span>
+            )}
+            {control.start && (
+              <button
+                type="button"
+                className="wg-signin-act"
+                onClick={control.busy ? control.cancel : control.start}
+              >
+                {control.busy ? "Cancel" : "Sign in again"}
+              </button>
+            )}
+          </span>
+        </span>
+      )}
+    </span>
+  );
+}
+
 function DirectRow({
   row,
   onRequestReset,
+  googleSignIn,
+  nowMs,
 }: {
   row: LimitsRow;
   onRequestReset?: RequestReset;
+  googleSignIn: GoogleSignInControl;
+  nowMs: number;
 }) {
   const name = providerLabel(row.provider);
   return (
@@ -949,9 +1147,13 @@ function DirectRow({
         </span>
       )}
 
-      <span className="wg-limits-reset" data-severity={row.resetSeverity}>
-        {row.resetText}
-      </span>
+      {row.provider === "google" && row.state === "ready" ? (
+        <GoogleSignInKey row={row} control={googleSignIn} nowMs={nowMs} />
+      ) : (
+        <span className="wg-limits-reset" data-severity={row.resetSeverity}>
+          {row.resetText}
+        </span>
+      )}
     </div>
   );
 }
@@ -1194,6 +1396,8 @@ interface LimitsSectionProps {
   onRefresh: () => Promise<void>;
   onSetAccountEnabled?: SetAccountEnabled;
   onUseReset?: UseReset;
+  /** The widget's shared sign-in; absent on the read-only browser monitor. */
+  googleSignIn?: GoogleSignInActions;
   webSurface?: boolean;
 }
 
@@ -1207,6 +1411,7 @@ function LimitsSection({
   onRefresh,
   onSetAccountEnabled,
   onUseReset,
+  googleSignIn,
   webSurface = false,
 }: LimitsSectionProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -1225,6 +1430,16 @@ function LimitsSection({
           setResetRequest(request);
         }
       : undefined;
+
+  // Sign-in state lives above the band, so it outlasts the hover card and
+  // is shared with the titlebar warning.
+  const googleSignInControl: GoogleSignInControl = {
+    expiry: data?.google_sign_in ?? null,
+    busy: googleSignIn?.busy ?? false,
+    error: googleSignIn?.error ?? null,
+    start: webSurface ? undefined : googleSignIn?.start,
+    cancel: googleSignIn?.cancel,
+  };
 
   const closeReset = () => {
     if (resetBusy) return;
@@ -1344,6 +1559,8 @@ function LimitsSection({
               key={provider}
               row={directRow}
               onRequestReset={requestReset}
+              googleSignIn={googleSignInControl}
+              nowMs={nowMs}
             />
           ) : null;
         }

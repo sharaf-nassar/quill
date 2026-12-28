@@ -2,6 +2,7 @@ pub mod codex;
 pub(crate) mod config_contract;
 pub mod cpa;
 pub(crate) mod deploy;
+pub(crate) mod google;
 pub mod manager;
 pub mod manifest;
 pub mod minimax;

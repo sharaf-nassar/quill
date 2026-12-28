@@ -8,6 +8,7 @@ pub enum IntegrationProvider {
     Claude,
     Codex,
     Pi,
+    Google,
     MiniMax,
 }
 
@@ -17,6 +18,7 @@ impl IntegrationProvider {
             Self::Claude => "claude",
             Self::Codex => "codex",
             Self::Pi => "pi",
+            Self::Google => "google",
             Self::MiniMax => "mini_max",
         }
     }
@@ -36,6 +38,7 @@ impl FromStr for IntegrationProvider {
             "claude" => Ok(Self::Claude),
             "codex" => Ok(Self::Codex),
             "pi" => Ok(Self::Pi),
+            "google" => Ok(Self::Google),
             "mini_max" => Ok(Self::MiniMax),
             _ => Err(format!("Unknown integration provider: {value}")),
         }

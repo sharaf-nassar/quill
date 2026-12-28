@@ -1,4 +1,4 @@
-use super::{codex, cpa, integration_mutation_guard, minimax, pi};
+use super::{codex, cpa, google, integration_mutation_guard, minimax, pi};
 use crate::brevity;
 use crate::integrations::cpa::{
     CpaConnectError, CpaConnectResult, CpaConnectionStatus, ValidatedCpaConnection,
@@ -15,6 +15,7 @@ const CONTEXT_TELEMETRY_ENABLED_KEY: &str = "feature.context_telemetry.enabled";
 const BREVITY_ENABLED_KEY: &str = "feature.brevity.enabled";
 const LEGACY_PROVIDER_STATUSES_KEY: &str = "integration.providers.v1";
 const PI_PROVIDER_STATUS_KEY: &str = "integration.provider.pi.v1";
+const GOOGLE_PROVIDER_STATUS_KEY: &str = "integration.provider.google.v1";
 
 fn demo_mode_active() -> bool {
     std::env::var("QUILL_DEMO_MODE").ok().as_deref() == Some("1")
@@ -178,6 +179,8 @@ pub fn confirm_enable_with_key(
         IntegrationProvider::Pi => {
             pi::install(app, features)?;
         }
+        // Nothing to install: the plan is signed in and read through Pi's CLI.
+        IntegrationProvider::Google => {}
         IntegrationProvider::MiniMax => {
             let key = api_key
                 .map(|k| k.trim().to_string())
@@ -209,7 +212,9 @@ pub fn confirm_enable_with_key(
     // provider so a freshly-enabled provider inherits the current setting and
     // a reinstalled provider's instruction file is not silently left without
     // its block.
-    if let Err(err) = sync_brevity_blocks(&statuses, features) {
+    if owns_instruction_files(provider)
+        && let Err(err) = sync_brevity_blocks(&statuses, features)
+    {
         log::warn!("Failed to sync brevity blocks after enabling {provider:?}: {err}");
     }
 
@@ -287,7 +292,9 @@ pub fn confirm_disable(
         status.enabled = false;
     }
     let remove_shared_config = should_remove_shared_config(&existing_statuses);
-    if let Err(err) = sync_brevity_blocks(&existing_statuses, features) {
+    if owns_instruction_files(provider)
+        && let Err(err) = sync_brevity_blocks(&existing_statuses, features)
+    {
         log::warn!("Failed to sync brevity blocks during disable of {provider:?}: {err}");
     }
 
@@ -301,6 +308,9 @@ pub fn confirm_disable(
         IntegrationProvider::Pi => {
             pi::uninstall(remove_shared_config)?;
         }
+        // The Google sign-in belongs to Pi, so disabling leaves it in place
+        // and only forgets when Quill saw it start.
+        IntegrationProvider::Google => google::clear_sign_in(&storage)?,
         IntegrationProvider::MiniMax => {
             minimax::delete_api_key(&storage)?;
         }
@@ -329,13 +339,20 @@ pub fn confirm_disable(
 }
 
 fn should_remove_shared_config(statuses: &[ProviderStatus]) -> bool {
-    !statuses.iter().any(|status| {
-        status.enabled
-            && matches!(
-                status.provider,
-                IntegrationProvider::Claude | IntegrationProvider::Codex | IntegrationProvider::Pi
-            )
-    })
+    !statuses
+        .iter()
+        .any(|status| status.enabled && owns_instruction_files(status.provider))
+}
+
+/// Service providers (Google, MiniMax) deploy nothing, so toggling one must
+/// never rewrite an agent's instruction file. Without this gate, enabling one
+/// from a profile with brevity off strips the brevity block another Quill
+/// profile wrote.
+fn owns_instruction_files(provider: IntegrationProvider) -> bool {
+    matches!(
+        provider,
+        IntegrationProvider::Claude | IntegrationProvider::Codex | IntegrationProvider::Pi
+    )
 }
 
 pub fn startup_refresh(app: &AppHandle) -> Result<Vec<ProviderStatus>, String> {
@@ -509,6 +526,7 @@ fn detect_all_with_storage(storage: &Storage) -> Result<Vec<ProviderStatus>, Str
         IntegrationProvider::Claude,
         IntegrationProvider::Codex,
         IntegrationProvider::Pi,
+        IntegrationProvider::Google,
         IntegrationProvider::MiniMax,
     ]
     .into_iter()
@@ -522,6 +540,7 @@ fn detect_provider(provider: IntegrationProvider) -> Result<ProviderStatus, Stri
         IntegrationProvider::Claude => crate::claude_setup::detect(),
         IntegrationProvider::Codex => codex::detect(),
         IntegrationProvider::Pi => pi::detect(),
+        IntegrationProvider::Google => google::detect(),
         IntegrationProvider::MiniMax => minimax::detect(),
     }
 }
@@ -617,7 +636,7 @@ fn repair_provider(
             }
             pi::install(app, features)
         }
-        IntegrationProvider::MiniMax => Ok(()),
+        IntegrationProvider::Google | IntegrationProvider::MiniMax => Ok(()),
     }
 }
 
@@ -636,7 +655,7 @@ fn sync_features_for_enabled_providers(
             IntegrationProvider::Claude => crate::claude_setup::install(app, features),
             IntegrationProvider::Codex => codex::install(app, features),
             IntegrationProvider::Pi => pi::install(app, features),
-            IntegrationProvider::MiniMax => Ok(()),
+            IntegrationProvider::Google | IntegrationProvider::MiniMax => Ok(()),
         };
 
         match result {
@@ -702,14 +721,20 @@ fn load_saved_statuses(storage: &Storage) -> Result<Vec<ProviderStatus>, String>
         .map(|json| parse_saved_statuses(&json))
         .unwrap_or_default();
 
-    if let Some(json) = storage.get_setting(PI_PROVIDER_STATUS_KEY)? {
+    for (key, provider) in [
+        (PI_PROVIDER_STATUS_KEY, IntegrationProvider::Pi),
+        (GOOGLE_PROVIDER_STATUS_KEY, IntegrationProvider::Google),
+    ] {
+        let Some(json) = storage.get_setting(key)? else {
+            continue;
+        };
         match serde_json::from_str::<ProviderStatus>(&json) {
-            Ok(status) if status.provider == IntegrationProvider::Pi => {
-                statuses.retain(|saved| saved.provider != IntegrationProvider::Pi);
+            Ok(status) if status.provider == provider => {
+                statuses.retain(|saved| saved.provider != provider);
                 statuses.push(status);
             }
-            Ok(_) => log::warn!("Ignoring non-Pi status in Pi provider settings"),
-            Err(err) => log::warn!("Failed to parse saved Pi provider settings: {err}"),
+            Ok(_) => log::warn!("Ignoring mismatched status in {provider} provider settings"),
+            Err(err) => log::warn!("Failed to parse saved {provider} provider settings: {err}"),
         }
     }
 
@@ -754,11 +779,23 @@ fn save_statuses(storage: &Storage, statuses: &[ProviderStatus]) -> Result<(), S
         .ok_or_else(|| "Missing Pi provider status".to_string())?;
     let legacy_json = serde_json::to_string(&legacy_statuses).map_err(|e| e.to_string())?;
     let pi_json = serde_json::to_string(pi_status).map_err(|e| e.to_string())?;
+    // Like Pi, Google keeps its own key so the legacy list stays readable by
+    // builds that predate the provider.
+    let google_json = statuses
+        .iter()
+        .find(|status| status.provider == IntegrationProvider::Google)
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| e.to_string())?;
 
-    storage.set_settings_atomically(&[
-        (LEGACY_PROVIDER_STATUSES_KEY, &legacy_json),
-        (PI_PROVIDER_STATUS_KEY, &pi_json),
-    ])
+    let mut settings = vec![
+        (LEGACY_PROVIDER_STATUSES_KEY, legacy_json.as_str()),
+        (PI_PROVIDER_STATUS_KEY, pi_json.as_str()),
+    ];
+    if let Some(google_json) = &google_json {
+        settings.push((GOOGLE_PROVIDER_STATUS_KEY, google_json));
+    }
+    storage.set_settings_atomically(&settings)
 }
 
 fn log_statuses(statuses: &[ProviderStatus]) {

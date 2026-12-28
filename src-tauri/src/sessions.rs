@@ -95,6 +95,11 @@ pub(crate) fn validate_retained_notify_source(
     provider: IntegrationProvider,
     candidate_path: &Path,
 ) -> Result<Option<DiscoveredRetainedJsonlSource>, RetainedNotifySourceValidationError> {
+    if provider == IntegrationProvider::Google {
+        return Err(RetainedNotifySourceValidationError::Invalid(
+            "Google has no session transcripts",
+        ));
+    }
     if provider == IntegrationProvider::MiniMax {
         let canonical_path = canonicalize_notify_candidate(provider, candidate_path)?;
         std::fs::metadata(&canonical_path).map_err(|error| {
@@ -140,7 +145,9 @@ pub(crate) fn validate_retained_notify_source(
                 )
             })?,
         ),
-        IntegrationProvider::MiniMax => unreachable!("MiniMax returned above"),
+        IntegrationProvider::Google | IntegrationProvider::MiniMax => {
+            unreachable!("Google and MiniMax returned above")
+        }
     };
 
     match std::fs::symlink_metadata(&resolved_root_path) {
@@ -335,7 +342,10 @@ fn retained_jsonl_source_layout_hint(
         IntegrationProvider::Pi if !components.is_empty() => {
             Some(RetainedJsonlSourceLayoutHint::PiTranscript)
         }
-        IntegrationProvider::Codex | IntegrationProvider::Pi | IntegrationProvider::MiniMax => None,
+        IntegrationProvider::Codex
+        | IntegrationProvider::Pi
+        | IntegrationProvider::Google
+        | IntegrationProvider::MiniMax => None,
     }
 }
 
@@ -4056,7 +4066,9 @@ pub(crate) fn extract_messages_from_jsonl_records(
         IntegrationProvider::Pi => {
             unreachable!("Pi is decoded directly into owned PiSession entries")
         }
-        IntegrationProvider::MiniMax => unreachable!("MiniMax has no transcript source"),
+        IntegrationProvider::Google | IntegrationProvider::MiniMax => {
+            unreachable!("Google and MiniMax have no transcript source")
+        }
     }
 }
 
@@ -5465,7 +5477,10 @@ pub(crate) fn find_session_path(
     provider: IntegrationProvider,
     session_id: &str,
 ) -> Result<Option<PathBuf>, String> {
-    if provider == IntegrationProvider::MiniMax {
+    if matches!(
+        provider,
+        IntegrationProvider::Google | IntegrationProvider::MiniMax
+    ) {
         return Ok(None);
     }
     if let Some(storage) = crate::STORAGE.get()

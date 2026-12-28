@@ -105,7 +105,19 @@ export interface UsageData {
   provider_resets: LimitReset[];
   cpa_accounts: CpaAccountHealth[];
   cpa_pools: CpaPoolAggregate[];
+  google_sign_in?: GoogleSignIn;
+  /** Google is enabled but Pi holds no sign-in for it; the row is hidden. */
+  google_signed_out?: boolean;
   error: string | null;
+}
+
+/**
+ * When Pi's Google AI Ultra sign-in lapses. `exact` is false when Quill only
+ * observed a working token, so the time is the latest the sign-in can end.
+ */
+export interface GoogleSignIn {
+  expires_at: string;
+  exact: boolean;
 }
 
 export interface IndicatorMetric {
@@ -340,7 +352,12 @@ export interface AppUpdateStatus {
 
 // Integration provider types
 
-export type IntegrationProvider = "claude" | "codex" | "pi" | "mini_max";
+export type IntegrationProvider =
+  | "claude"
+  | "codex"
+  | "pi"
+  | "google"
+  | "mini_max";
 export type IndicatorPrimaryProvider = IntegrationProvider | null;
 
 export type ProviderSetupState =
@@ -448,6 +465,7 @@ export interface RuntimeSettings {
   alwaysOnTop: boolean;
   crashReportingEnabled: boolean;
   autoUpdateEnabled: boolean;
+  googleSignInWarningHours: number;
 }
 
 export interface IntegrationFeatures {

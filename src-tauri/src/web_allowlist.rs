@@ -121,6 +121,8 @@ mod tests {
             "confirm_disable_provider",
             "regenerate_web_pairing_code",
             "integrate_appimage",
+            "google_sign_in",
+            "cancel_google_sign_in",
         ] {
             assert!(!is_permitted_command(command), "denied setter: {command}");
         }

@@ -183,6 +183,7 @@ const runtimeSettings: RuntimeSettings = {
   alwaysOnTop: true,
   crashReportingEnabled: false,
   autoUpdateEnabled: false,
+  googleSignInWarningHours: 24,
 };
 
 // --- Live usage (utilization is a 0–100 percentage; thresholds 50 / 80) -------

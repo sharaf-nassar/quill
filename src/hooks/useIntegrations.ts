@@ -9,7 +9,13 @@ import type {
   StatusIndicatorState,
 } from "../types";
 
-const PROVIDER_ORDER: IntegrationProvider[] = ["claude", "codex", "pi", "mini_max"];
+const PROVIDER_ORDER: IntegrationProvider[] = [
+  "claude",
+  "codex",
+  "pi",
+  "google",
+  "mini_max",
+];
 
 export type ProviderActionErrors = Partial<Record<IntegrationProvider, string>>;
 

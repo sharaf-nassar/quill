@@ -339,6 +339,10 @@ const ALWAYS_ON_TOP_KEY: &str = "always_on_top";
 // default rather than a user's decision to transmit.
 const CRASH_REPORTING_OPT_IN_KEY: &str = "crash_reporting.opt_in";
 const AUTO_UPDATE_KEY: &str = "updates.auto_install";
+const GOOGLE_SIGN_IN_WARNING_HOURS_KEY: &str = "integration.google.sign_in_warning_hours";
+// One hour up to the whole 7-day sign-in.
+const GOOGLE_SIGN_IN_WARNING_MIN_HOURS: i64 = 1;
+const GOOGLE_SIGN_IN_WARNING_MAX_HOURS: i64 = 168;
 
 // One-time marker for the widget's stored window size. The pre-widget main
 // window was a split-pane surface users had grown several hundred pixels wider
@@ -2550,11 +2554,14 @@ fn native_usage_providers(
     statuses: &[ProviderStatus],
     cpa_configured: bool,
 ) -> Vec<integrations::IntegrationProvider> {
-    if cpa_configured {
-        Vec::new()
-    } else {
-        enabled_providers(statuses)
-    }
+    // CPA replaces the Claude, Codex, and MiniMax reads. The Google AI Ultra
+    // allowance has no CPA source, so its read continues beside CPA.
+    enabled_providers(statuses)
+        .into_iter()
+        .filter(|provider| {
+            !cpa_configured || *provider == integrations::IntegrationProvider::Google
+        })
+        .collect()
 }
 
 fn sort_and_dedup_usage_buckets(buckets: &mut Vec<UsageBucket>) {
@@ -2670,8 +2677,14 @@ fn load_cached_usage_data(statuses: &[ProviderStatus]) -> UsageData {
         };
     }
 
+    // A sign-out clears the sign-in record but not the stored snapshots, so
+    // without a record the last Google number is from a sign-in that ended.
+    let google_signed_in = google_sign_in_expiry(statuses).is_some();
     let mut buckets = Vec::new();
     for provider in enabled_providers {
+        if provider == integrations::IntegrationProvider::Google && !google_signed_in {
+            continue;
+        }
         if let Some(mut provider_buckets) = load_cached_usage_buckets(provider) {
             buckets.append(&mut provider_buckets);
         }
@@ -2704,7 +2717,74 @@ fn load_cached_usage_data(statuses: &[ProviderStatus]) -> UsageData {
         .map(|snapshot| snapshot.health.clone())
         .collect();
     let cpa_pools = cpa::aggregate::compute_cpa_pools(&cpa_snapshots);
-    build_usage_data_with_cpa(buckets, errors, Vec::new(), cpa_accounts, cpa_pools)
+    let mut usage = build_usage_data_with_cpa(buckets, errors, Vec::new(), cpa_accounts, cpa_pools);
+    usage.google_sign_in = google_sign_in_expiry(statuses);
+    usage
+}
+
+fn google_sign_in_expiry(statuses: &[ProviderStatus]) -> Option<models::GoogleSignIn> {
+    statuses
+        .iter()
+        .any(|status| {
+            status.enabled && status.provider == integrations::IntegrationProvider::Google
+        })
+        .then(get_storage)?
+        .ok()
+        .and_then(|storage| {
+            run_blocking(move || Ok(integrations::google::sign_in_expiry(storage)))
+                .ok()
+                .flatten()
+        })
+}
+
+/// React to a sign-in or sign-out made in Pi without waiting for the next
+/// poll. Runs for the life of the app.
+async fn watch_google_sign_in(app: tauri::AppHandle) {
+    let (changed_tx, mut changed) = tokio::sync::mpsc::unbounded_channel();
+    let _watcher = match integrations::google::watch_pi_credentials(move || {
+        let _ = changed_tx.send(());
+    }) {
+        Ok(watcher) => watcher,
+        Err(error) => {
+            log::info!("Pi credential watch unavailable: {error}");
+            return;
+        }
+    };
+    while changed.recv().await.is_some() {
+        // Pi can write the file more than once for one change.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        while changed.try_recv().is_ok() {}
+
+        let google_enabled = get_storage()
+            .and_then(integrations::load_statuses)
+            .is_ok_and(|statuses| {
+                statuses.iter().any(|status| {
+                    status.enabled && status.provider == integrations::IntegrationProvider::Google
+                })
+            });
+        if !google_enabled {
+            continue;
+        }
+        clear_usage_cache().await;
+        if let Err(error) = refresh_usage_cache(Some(&app), false).await {
+            log::warn!("Usage refresh after a Pi credential change failed: {error}");
+        }
+        // That read can make Pi refresh its token and rewrite the file, which
+        // is not news; without this the watch would feed itself.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        while changed.try_recv().is_ok() {}
+    }
+}
+
+/// Sign-in tracking only feeds the expiry readout, so a failed write is
+/// logged and never fails the poll.
+fn track_google_sign_in(update: fn(&storage::Storage) -> Result<(), String>) {
+    let Ok(storage) = get_storage() else {
+        return;
+    };
+    if let Err(error) = run_blocking(move || update(storage)) {
+        log::warn!("Failed to track the Google sign-in: {error}");
+    }
 }
 
 fn indicator_updated_at(
@@ -2796,6 +2876,7 @@ async fn refresh_usage_cache(
         let mut live_buckets = Vec::new();
         let mut display_buckets = Vec::new();
         let mut codex_transcript_measured_at = None;
+        let mut google_signed_out = false;
         let mut provider_errors = Vec::new();
         let mut provider_credits = Vec::new();
         let mut cpa_snapshots = Vec::new();
@@ -3037,6 +3118,33 @@ async fn refresh_usage_cache(
                 integrations::IntegrationProvider::Pi => {
                     // Pi has transcript analytics but no quota API in v1.
                 }
+                integrations::IntegrationProvider::Google => {
+                    // shortcut: no failure cooldown, a failed read retries every
+                    // poll; add one if Google starts rate-limiting the meter.
+                    match fetcher::fetch_google_ai_ultra_usage().await {
+                        Ok(Some(bucket)) => {
+                            track_google_sign_in(integrations::google::observe_signed_in);
+                            display_buckets.push(bucket.clone());
+                            live_buckets.push(bucket);
+                        }
+                        // Signed out is a setting to finish, not a failed
+                        // read: no row, no cached number, no provider error.
+                        // Settings carries the warning instead.
+                        Ok(None) => {
+                            track_google_sign_in(integrations::google::clear_sign_in);
+                            google_signed_out = true;
+                        }
+                        Err(message) => {
+                            provider_errors.push(UsageProviderError {
+                                provider,
+                                source: Default::default(),
+                                kind: ProviderErrorKind::Server,
+                                message,
+                            });
+                            append_cached_buckets(&mut display_buckets, provider);
+                        }
+                    }
+                }
             }
         }
 
@@ -3106,6 +3214,8 @@ async fn refresh_usage_cache(
         );
         usage.provider_resets = provider_resets;
         usage.codex_transcript_measured_at = codex_transcript_measured_at;
+        usage.google_sign_in = google_sign_in_expiry(&statuses);
+        usage.google_signed_out = google_signed_out;
         let usage = store_usage_cache(usage, &status_key, &statuses);
 
         if let Some(app) = app {
@@ -4050,6 +4160,15 @@ fn load_runtime_settings(storage: &Storage) -> RuntimeSettings {
             AUTO_UPDATE_KEY,
             defaults.auto_update_enabled,
         ),
+        google_sign_in_warning_hours: read_i64_setting(
+            storage,
+            GOOGLE_SIGN_IN_WARNING_HOURS_KEY,
+            defaults.google_sign_in_warning_hours,
+        )
+        .clamp(
+            GOOGLE_SIGN_IN_WARNING_MIN_HOURS,
+            GOOGLE_SIGN_IN_WARNING_MAX_HOURS,
+        ),
     }
 }
 
@@ -4059,6 +4178,7 @@ fn bool_setting_value(value: bool) -> &'static str {
 
 fn persist_runtime_settings(storage: &Storage, settings: &RuntimeSettings) -> Result<(), String> {
     let live_interval = settings.live_usage_interval_seconds.to_string();
+    let sign_in_warning = settings.google_sign_in_warning_hours.to_string();
     storage.set_settings_atomically(&[
         (
             LIVE_USAGE_ENABLED_KEY,
@@ -4077,6 +4197,7 @@ fn persist_runtime_settings(storage: &Storage, settings: &RuntimeSettings) -> Re
             AUTO_UPDATE_KEY,
             bool_setting_value(settings.auto_update_enabled),
         ),
+        (GOOGLE_SIGN_IN_WARNING_HOURS_KEY, sign_in_warning.as_str()),
     ])
 }
 
@@ -4102,6 +4223,10 @@ fn apply_runtime_settings(
     settings.live_usage_interval_seconds = settings
         .live_usage_interval_seconds
         .clamp(LIVE_USAGE_INTERVAL_MIN_SECS, LIVE_USAGE_INTERVAL_MAX_SECS);
+    settings.google_sign_in_warning_hours = settings.google_sign_in_warning_hours.clamp(
+        GOOGLE_SIGN_IN_WARNING_MIN_HOURS,
+        GOOGLE_SIGN_IN_WARNING_MAX_HOURS,
+    );
 
     let window = app.get_webview_window("main");
     let native_changed = previous.always_on_top != settings.always_on_top;
@@ -5175,6 +5300,27 @@ async fn set_minimax_api_key(
     Ok(status)
 }
 
+/// Run Pi's Google AI Ultra sign-in from Quill, then read the allowance with
+/// the new credential. Resolves when Pi exits, which can take minutes while
+/// the operator finishes in the browser.
+#[tauri::command]
+async fn google_sign_in(app: tauri::AppHandle) -> Result<(), String> {
+    integrations::google::sign_in().await?;
+    track_google_sign_in(integrations::google::record_sign_in);
+
+    clear_usage_cache().await;
+    if let Err(error) = refresh_usage_cache(Some(&app), false).await {
+        log::warn!("Usage refresh after Google sign-in failed: {error}");
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_google_sign_in() {
+    integrations::google::cancel_sign_in();
+}
+
 // Lifecycle validation and persistence cannot interleave with a polling write.
 async fn mutate_cpa_lifecycle<T>(
     operation: impl std::future::Future<Output = Result<T, integrations::cpa::CpaConnectError>>,
@@ -5676,6 +5822,8 @@ fn finish_setup(app: &tauri::AppHandle, storage: &'static Storage) -> tauri::Res
 
     updater::spawn(app.clone());
 
+    tauri::async_runtime::spawn(watch_google_sign_in(app.clone()));
+
     // Refresh live usage in the background. Interval and enable flag come
     // from RuntimeSettings so the Settings window can adjust both at runtime.
     {
@@ -6064,6 +6212,8 @@ pub fn run() {
             confirm_disable_provider,
             set_brevity_enabled,
             set_minimax_api_key,
+            google_sign_in,
+            cancel_google_sign_in,
             set_cpa_connection,
             set_cpa_account_enabled,
             use_limit_reset,
@@ -6547,6 +6697,7 @@ mod tests {
         let providers = [
             integrations::IntegrationProvider::Claude,
             integrations::IntegrationProvider::Codex,
+            integrations::IntegrationProvider::Google,
             integrations::IntegrationProvider::MiniMax,
         ];
         let statuses = providers.map(|provider| ProviderStatus {
@@ -6561,7 +6712,10 @@ mod tests {
             last_detection_attempts: Vec::new(),
         });
 
-        assert!(native_usage_providers(&statuses, true).is_empty());
+        assert_eq!(
+            native_usage_providers(&statuses, true),
+            [integrations::IntegrationProvider::Google]
+        );
         assert_eq!(native_usage_providers(&statuses, false), providers);
     }
 

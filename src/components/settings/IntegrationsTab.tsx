@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type {
   CpaConnectError,
   CpaConnectErrorCode,
@@ -8,18 +9,22 @@ import type {
   IndicatorPrimaryProvider,
   IntegrationProvider,
   ProviderStatus,
+  UsageData,
 } from "../../types";
 import type { UseIntegrationsResult } from "../../hooks/useIntegrations";
 import type { UseIntegrationFeaturesResult } from "../../hooks/useIntegrationFeatures";
+import type { UseRuntimeSettingsResult } from "../../hooks/useRuntimeSettings";
 import { useToast } from "../../hooks/useToast";
 import { providerLabel } from "../../utils/providers";
 import ConfirmDialog from "../ConfirmDialog";
 import SettingRow from "./SettingRow";
 import Toggle, { type ToggleTone } from "./Toggle";
+import { clampInt } from "./utils";
 
 interface IntegrationsTabProps {
   integrations: UseIntegrationsResult;
   features: UseIntegrationFeaturesResult;
+  runtime: UseRuntimeSettingsResult;
 }
 
 interface PendingProviderAction {
@@ -350,6 +355,10 @@ function providerActionCopy(action: PendingProviderAction) {
     description = disabling
       ? "Quill will remove its extension, managed AGENTS.md block, setup state, and extension log. Pi tracking and the OAuth fallback for limits and Claude resets will stop. Your Pi sign-ins, sessions, other extensions and instructions, and indexed Quill history stay intact. Run /reload in open Pi sessions to unload the extension and instructions."
       : "Quill installs the executable extensions/quill.ts and a managed block in AGENTS.md under ~/.pi/agent (or $PI_CODING_AGENT_DIR). Quill repairs and updates its managed files automatically. It writes the local server and context URLs, hostname, and local authentication secret to ~/.config/quill/config.json. If a direct Claude or Codex limits check fails, Quill may ask Pi for a short-lived OAuth token and send it to Anthropic or OpenAI to check those limits. This fallback also applies to Claude resets you request. Pi sign-in is not required for setup. Run /reload in open Pi sessions to apply the changes.";
+  } else if (action.provider === "google") {
+    description = disabling
+      ? "Quill will stop reading your Google AI Ultra allowance. Your Pi sign-in and stored history stay intact."
+      : "Quill reads your Google AI Ultra plan's monthly allowance through Pi. On each limits check it asks Pi for a short-lived OAuth token and sends it to Google. Nothing is installed, and Pi keeps the sign-in.";
   } else if (action.provider === "mini_max") {
     description = disabling
       ? "Quill will remove your stored MiniMax API key and stop tracking subscription usage. Historical data stays in the app."
@@ -368,7 +377,7 @@ function providerActionCopy(action: PendingProviderAction) {
   };
 }
 
-function IntegrationsTab({ integrations, features }: IntegrationsTabProps) {
+function IntegrationsTab({ integrations, features, runtime }: IntegrationsTabProps) {
   const { toast } = useToast();
   const {
     statuses,
@@ -389,6 +398,34 @@ function IntegrationsTab({ integrations, features }: IntegrationsTabProps) {
   const [editingMinimaxKey, setEditingMinimaxKey] = useState(false);
   const [minimaxKeyDraft, setMinimaxKeyDraft] = useState("");
   const [savingMinimaxKey, setSavingMinimaxKey] = useState(false);
+  const [googleSigningIn, setGoogleSigningIn] = useState(false);
+  // Typed hours stay a draft until the field is left, so a half-typed number
+  // is never clamped or saved mid-keystroke.
+  const [warningDraft, setWarningDraft] = useState<string | null>(null);
+  // The widget hides a signed-out Google row, so this window is where the
+  // operator learns that the enabled provider still needs a sign-in.
+  const [googleSignedOut, setGoogleSignedOut] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    const apply = (usage: UsageData) => {
+      if (active) setGoogleSignedOut(usage.google_signed_out === true);
+    };
+    // The cached read never contacts a provider; live polls arrive as events.
+    void invoke<UsageData>("get_cached_usage_data").then(apply, () => {});
+    void listen<UsageData>("usage-updated", (event) => apply(event.payload)).then(
+      (stop) => {
+        if (active) unlisten = stop;
+        else stop();
+      },
+      () => {},
+    );
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
 
   const enabledProviders = statuses
     .filter((status) => status.enabled)
@@ -398,6 +435,7 @@ function IntegrationsTab({ integrations, features }: IntegrationsTabProps) {
     !enabledProviders.includes(indicatorPrimaryProvider);
 
   const minimax = statuses.find((s) => s.provider === "mini_max");
+  const google = statuses.find((s) => s.provider === "google");
 
   const handleConfirm = async () => {
     if (!pending || inFlightProviders.has(pending.provider)) return;
@@ -433,6 +471,32 @@ function IntegrationsTab({ integrations, features }: IntegrationsTabProps) {
     } finally {
       setSavingMinimaxKey(false);
     }
+  };
+
+  const handleGoogleSignIn = async () => {
+    setGoogleSigningIn(true);
+    try {
+      await invoke("google_sign_in");
+      toast("info", "Google AI Ultra plan connected");
+    } catch (err) {
+      const message = String(err);
+      if (message === "Sign-in cancelled.") toast("info", message);
+      else toast("error", `Google sign-in failed: ${message}`);
+    } finally {
+      setGoogleSigningIn(false);
+    }
+  };
+
+  const commitWarningHours = () => {
+    if (warningDraft === null) return;
+    const typed = parseInt(warningDraft, 10);
+    setWarningDraft(null);
+    if (Number.isNaN(typed)) return;
+    const hours = clampInt(typed, 1, 168);
+    if (hours === runtime.settings.googleSignInWarningHours) return;
+    void runtime
+      .save({ ...runtime.settings, googleSignInWarningHours: hours })
+      .catch((err) => toast("error", String(err)));
   };
 
   const confirmCopy = pending ? providerActionCopy(pending) : null;
@@ -534,6 +598,17 @@ function IntegrationsTab({ integrations, features }: IntegrationsTabProps) {
               ? status.lastError ?? "Integration setup failed."
               : state.tone === "na" && attempts.length > 0
               ? `CLI not found. Checked: ${attempts.slice(0, 3).join(", ")}${attempts.length > 3 ? " …" : ""}`
+              : provider === "google"
+                ? state.tone === "na"
+                  ? "Pi CLI not detected. The plan is signed in and read through Pi."
+                  : status.enabled && googleSignedOut
+                    ? (
+                      <span className="settings-row-warning" role="status">
+                        Enabled, but Pi is not signed in to Google. The widget
+                        hides Google until you sign in below.
+                      </span>
+                    )
+                    : "Tracks your Google AI Ultra plan's monthly allowance through Pi."
               : state.tone === "on"
                 ? "Quill assets installed and active."
                 : state.tone === "setup"
@@ -634,6 +709,60 @@ function IntegrationsTab({ integrations, features }: IntegrationsTabProps) {
                 Edit
               </button>
             )
+          }
+        />
+      )}
+
+      {google?.enabled && (
+        <SettingRow
+          label="Google sign-in"
+          description={
+            googleSigningIn
+              ? "Finish signing in to Google in your browser. This can take a few minutes."
+              : "Runs Pi's Google sign-in in your browser; Pi keeps the credential. Google ends each sign-in after 7 days. Requests on the plan follow Google's Unpaid Services terms: Google may log and review prompts and responses."
+          }
+          control={
+            googleSigningIn ? (
+              <button
+                type="button"
+                className="settings-button"
+                onClick={() => void invoke("cancel_google_sign_in")}
+              >
+                Cancel
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="settings-button"
+                onClick={() => void handleGoogleSignIn()}
+              >
+                Sign in
+              </button>
+            )
+          }
+        />
+      )}
+
+      {google?.enabled && (
+        <SettingRow
+          label="Sign-in warning (hours)"
+          description="Range 1–168. How long before the Google sign-in ends the widget's title bar shows a warning you can click to sign in again."
+          control={
+            <input
+              type="number"
+              className="settings-input settings-input--narrow"
+              min={1}
+              max={168}
+              step={1}
+              value={warningDraft ?? runtime.settings.googleSignInWarningHours}
+              onChange={(e) => setWarningDraft(e.target.value)}
+              onBlur={commitWarningHours}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") e.currentTarget.blur();
+              }}
+              disabled={runtime.loading}
+              aria-label="Google sign-in warning, hours"
+            />
           }
         />
       )}

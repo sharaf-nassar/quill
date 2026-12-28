@@ -20,6 +20,7 @@ import { openManageWindow } from "./lib/manageWindow";
 import ViewRegion from "./components/widget/ViewRegion";
 import WidgetTitleBar from "./components/widget/WidgetTitleBar";
 import { useAppUpdate } from "./hooks/useAppUpdate";
+import { useGoogleSignIn } from "./hooks/useGoogleSignIn";
 import type { UseIntegrationsResult } from "./hooks/useIntegrations";
 import { useToast } from "./hooks/useToast";
 import type { CpaConnectionStatus, UsageData } from "./types";
@@ -38,6 +39,7 @@ function App({ integrations }: AppProps) {
   const [showMenu, setShowMenu] = useState(false);
   const [menuPos, setMenuPos] = useState({ x: 0, y: 0 });
   const appUpdate = useAppUpdate();
+  const googleSignIn = useGoogleSignIn();
   // Covers the gap between the click and the backend's `installing` status.
   const [updateRequested, setUpdateRequested] = useState(false);
   const usageRequestRef = useRef<Promise<UsageData> | null>(null);
@@ -56,6 +58,9 @@ function App({ integrations }: AppProps) {
     .filter((status) => status.enabled)
     .map((status) => status.provider)
     .join(",");
+  const googleEnabled = statuses.some(
+    (status) => status.provider === "google" && status.enabled,
+  );
   const hasUsageSource = hasEnabledProvider || cpaConfigured === true;
   const usageSourcesLoading = providersLoading || cpaConfigured === null;
   const cpaPoolProviders = new Set(
@@ -276,6 +281,15 @@ function App({ integrations }: AppProps) {
         updating={updateRequested || (appUpdate?.installing ?? false)}
         onUpdate={() => void handleUpdate()}
         onClose={() => void handleClose()}
+        googleSignIn={
+          googleEnabled && !usageData?.google_signed_out
+            ? {
+                expiresAt: usageData?.google_sign_in?.expires_at ?? null,
+                busy: googleSignIn.busy,
+                onSignIn: googleSignIn.start,
+              }
+            : null
+        }
       />
       <div className="wg-rule" />
       <div className="wg-scroll">
@@ -327,6 +341,7 @@ function App({ integrations }: AppProps) {
                   });
                   setUsageData(data);
                 }}
+                googleSignIn={googleSignIn}
               />
               <div className="wg-rule" />
               <ViewRegion />
