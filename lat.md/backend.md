@@ -1789,7 +1789,7 @@ Codex live usage now comes from `codex app-server` `account/rateLimits/read` ins
 
 MiniMax live usage comes from the coding plan API at `api.minimax.io` via [[src-tauri/src/fetcher.rs#fetch_minimax_usage]]. It reads the API key from the SQLite settings table and parses the `model_remains` array into 5-hour and weekly `UsageBucket` entries, filtering out models with zero quota.
 
-Google live usage is the AI Ultra monthly allowance via [[src-tauri/src/fetcher.rs#fetch_google_ai_ultra_usage]], described in [[features#Features#Live Usage View#Google AI Ultra Allowance]].
+Google live usage is the AI Ultra monthly allowance via [[src-tauri/src/fetcher.rs#fetch_google_ai_ultra_usage]] plus the agy CLI's quota via [[src-tauri/src/fetcher.rs#fetch_agy_usage]], read concurrently and described in [[features#Features#Live Usage View#Google AI Ultra Allowance]].
 
 `get_session_breakdown` now accepts optional provider and limit arguments so Codex live views can request a provider-scoped active set without being crowded out by Claude sessions.
 

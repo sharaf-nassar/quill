@@ -106,7 +106,7 @@ export interface UsageData {
   cpa_accounts: CpaAccountHealth[];
   cpa_pools: CpaPoolAggregate[];
   google_sign_in?: GoogleSignIn;
-  /** Google is enabled but Pi holds no sign-in for it; the row is hidden. */
+  /** Google is enabled but neither Pi nor agy holds a sign-in; the row is hidden. */
   google_signed_out?: boolean;
   error: string | null;
 }

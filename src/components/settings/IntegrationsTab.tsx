@@ -357,8 +357,8 @@ function providerActionCopy(action: PendingProviderAction) {
       : "Quill installs the executable extensions/quill.ts and a managed block in AGENTS.md under ~/.pi/agent (or $PI_CODING_AGENT_DIR). Quill repairs and updates its managed files automatically. It writes the local server and context URLs, hostname, and local authentication secret to ~/.config/quill/config.json. If a direct Claude or Codex limits check fails, Quill may ask Pi for a short-lived OAuth token and send it to Anthropic or OpenAI to check those limits. This fallback also applies to Claude resets you request. Pi sign-in is not required for setup. Run /reload in open Pi sessions to apply the changes.";
   } else if (action.provider === "google") {
     description = disabling
-      ? "Quill will stop reading your Google AI Ultra allowance. Your Pi sign-in and stored history stay intact."
-      : "Quill reads your Google AI Ultra plan's monthly allowance through Pi. On each limits check it asks Pi for a short-lived OAuth token and sends it to Google. Nothing is installed, and Pi keeps the sign-in.";
+      ? "Quill will stop reading your Google subscription usage. Your Pi and agy sign-ins and stored history stay intact."
+      : "Quill reads your Google subscription usage through the sign-ins Pi and the agy CLI hold, whichever are present. On each limits check it asks Pi for a short-lived OAuth token and sends it to Google, and runs agy's own usage command. Nothing is installed, and each tool keeps its sign-in.";
   } else if (action.provider === "mini_max") {
     description = disabling
       ? "Quill will remove your stored MiniMax API key and stop tracking subscription usage. Historical data stays in the app."
@@ -436,6 +436,8 @@ function IntegrationsTab({ integrations, features, runtime }: IntegrationsTabPro
 
   const minimax = statuses.find((s) => s.provider === "mini_max");
   const google = statuses.find((s) => s.provider === "google");
+  // Google can also be fed by agy alone; the sign-in Quill runs is Pi's.
+  const piDetected = statuses.some((s) => s.provider === "pi" && s.detectedCli);
 
   const handleConfirm = async () => {
     if (!pending || inFlightProviders.has(pending.provider)) return;
@@ -600,15 +602,16 @@ function IntegrationsTab({ integrations, features, runtime }: IntegrationsTabPro
               ? `CLI not found. Checked: ${attempts.slice(0, 3).join(", ")}${attempts.length > 3 ? " …" : ""}`
               : provider === "google"
                 ? state.tone === "na"
-                  ? "Pi CLI not detected. The plan is signed in and read through Pi."
+                  ? "Neither Pi nor the agy CLI was detected. Google usage is read through their sign-ins."
                   : status.enabled && googleSignedOut
                     ? (
                       <span className="settings-row-warning" role="status">
-                        Enabled, but Pi is not signed in to Google. The widget
-                        hides Google until you sign in below.
+                        Enabled, but neither Pi nor agy is signed in to Google.
+                        The widget hides Google until one is:{" "}
+                        {piDetected && "sign in to Pi below, or "}run agy login.
                       </span>
                     )
-                    : "Tracks your Google AI Ultra plan's monthly allowance through Pi."
+                    : "Tracks your Google subscription usage through the sign-ins Pi and the agy CLI hold."
               : state.tone === "on"
                 ? "Quill assets installed and active."
                 : state.tone === "setup"
@@ -713,9 +716,9 @@ function IntegrationsTab({ integrations, features, runtime }: IntegrationsTabPro
         />
       )}
 
-      {google?.enabled && (
+      {google?.enabled && piDetected && (
         <SettingRow
-          label="Google sign-in"
+          label="Google sign-in through Pi"
           description={
             googleSigningIn
               ? "Finish signing in to Google in your browser. This can take a few minutes."
@@ -743,10 +746,10 @@ function IntegrationsTab({ integrations, features, runtime }: IntegrationsTabPro
         />
       )}
 
-      {google?.enabled && (
+      {google?.enabled && piDetected && (
         <SettingRow
           label="Sign-in warning (hours)"
-          description="Range 1–168. How long before the Google sign-in ends the widget's title bar shows a warning you can click to sign in again."
+          description="Range 1–168. How long before Pi's Google sign-in ends the widget's title bar shows a warning you can click to sign in again."
           control={
             <input
               type="number"

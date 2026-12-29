@@ -1496,6 +1496,102 @@ html[data-view="migration"] #root {
   flex: none;
 }
 
+/* Google's lines after the first belong to the row above: they keep the
+   swatch's slot but not the swatch, and carry no provider name. */
+.wg-limits-row[data-continued="true"] .wg-limits-swatch {
+  visibility: hidden;
+}
+
+/* Which Google sign-in a line reads. */
+.wg-limits-via {
+  font-size: 8px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+
+/* agy's line is one grid with a column per meter. A group spans the columns
+   of the windows it shows, a name over them. */
+.wg-limits-groups {
+  display: grid;
+  align-items: start;
+  column-gap: var(--space-md);
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.wg-limits-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+  min-width: 0;
+}
+
+.wg-limits-group-name {
+  font-size: 8px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The same gap as the line's grid, so a group's meters land on its columns. */
+.wg-limits-group .wg-limits-cells {
+  grid-template-columns: none;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: var(--space-md);
+}
+
+/* A narrow cell has no room to spare, so its window name never yields. */
+.wg-limits-group .wg-limits-window {
+  flex-shrink: 0;
+}
+
+/* A group with a window folded into its tooltip shows that tooltip for
+   keyboard focus too, and its window name does not raise a second, native one. */
+.wg-limits-group.wg-row-datum:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+}
+
+.wg-limits-group.wg-row-datum .wg-limits-window {
+  pointer-events: none;
+}
+
+/* The folded group sits last on the line and is narrower than its name, so
+   its tooltip and its name both hang from its right edge: the tooltip stays
+   inside the widget and the name runs left over the free space beside it. */
+.wg-limits-group.wg-row-datum::after {
+  right: 0;
+  left: auto;
+  transform: none;
+}
+
+.wg-limits-group.wg-row-datum .wg-limits-group-name {
+  justify-self: end;
+  width: max-content;
+  overflow: visible;
+}
+
+/* The folded group's meter is a sixth of the line, so its percent drops to
+   the Meta size, where a full `100%` still fits beside the window name. */
+.wg-limits-group.wg-row-datum .wg-limits-pct {
+  font-size: 10px;
+  font-weight: 600;
+  /* Drops the smaller figure's baseline onto the larger percents' baseline. */
+  line-height: 14px;
+}
+
+/* One height for every percent line, so meters stay level across type sizes. */
+.wg-limits-group .wg-limits-bucket-top {
+  height: 12px;
+}
+
 .wg-limits-cells {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(60px, 1fr));
@@ -1848,7 +1944,8 @@ html[data-view="migration"] #root {
   row-gap: var(--space-sm);
 }
 
-.wg-limits-row > .wg-limits-cells .wg-limits-pct {
+.wg-limits-row > .wg-limits-cells .wg-limits-pct,
+.wg-limits-group .wg-limits-pct {
   font-size: 12px;
   font-weight: 650;
 }

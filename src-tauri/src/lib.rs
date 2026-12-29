@@ -2316,6 +2316,18 @@ fn append_cached_buckets(
     }
 }
 
+/// Google has two sign-ins, Pi's and agy's, and each one's stored buckets are
+/// only served while that sign-in is the one that failed or is still live.
+fn append_cached_google_buckets(target: &mut Vec<UsageBucket>, agy: bool) {
+    let cached = load_cached_usage_buckets(integrations::IntegrationProvider::Google);
+    target.extend(cached.into_iter().flatten().filter(|bucket| {
+        bucket
+            .key
+            .starts_with(integrations::google::AGY_BUCKET_PREFIX)
+            == agy
+    }));
+}
+
 fn push_offline_error(
     errors: &mut Vec<UsageProviderError>,
     provider: integrations::IntegrationProvider,
@@ -2677,12 +2689,18 @@ fn load_cached_usage_data(statuses: &[ProviderStatus]) -> UsageData {
         };
     }
 
-    // A sign-out clears the sign-in record but not the stored snapshots, so
-    // without a record the last Google number is from a sign-in that ended.
-    let google_signed_in = google_sign_in_expiry(statuses).is_some();
     let mut buckets = Vec::new();
     for provider in enabled_providers {
-        if provider == integrations::IntegrationProvider::Google && !google_signed_in {
+        if provider == integrations::IntegrationProvider::Google {
+            // A sign-out clears the sign-in's record but not its stored
+            // snapshots, so without a record the last number is from a
+            // sign-in that ended.
+            if google_sign_in_expiry(statuses).is_some() {
+                append_cached_google_buckets(&mut buckets, false);
+            }
+            if get_storage().is_ok_and(integrations::google::agy_signed_in) {
+                append_cached_google_buckets(&mut buckets, true);
+            }
             continue;
         }
         if let Some(mut provider_buckets) = load_cached_usage_buckets(provider) {
@@ -3119,30 +3137,46 @@ async fn refresh_usage_cache(
                     // Pi has transcript analytics but no quota API in v1.
                 }
                 integrations::IntegrationProvider::Google => {
+                    // Two sign-ins feed this provider, Pi's and agy's, and
+                    // either may be absent.
                     // shortcut: no failure cooldown, a failed read retries every
                     // poll; add one if Google starts rate-limiting the meter.
-                    match fetcher::fetch_google_ai_ultra_usage().await {
+                    let (pi, agy) = tokio::join!(
+                        fetcher::fetch_google_ai_ultra_usage(),
+                        fetcher::fetch_agy_usage()
+                    );
+                    // Signed out of both is a setting to finish, not a failed
+                    // read: no row, no cached number, no provider error.
+                    // Settings carries the warning instead.
+                    google_signed_out = matches!((&pi, &agy), (Ok(None), Ok(None)));
+                    let mut failed = Vec::new();
+                    match pi {
                         Ok(Some(bucket)) => {
                             track_google_sign_in(integrations::google::observe_signed_in);
                             display_buckets.push(bucket.clone());
                             live_buckets.push(bucket);
                         }
-                        // Signed out is a setting to finish, not a failed
-                        // read: no row, no cached number, no provider error.
-                        // Settings carries the warning instead.
-                        Ok(None) => {
-                            track_google_sign_in(integrations::google::clear_sign_in);
-                            google_signed_out = true;
+                        Ok(None) => track_google_sign_in(integrations::google::clear_sign_in),
+                        Err(message) => failed.push((message, false)),
+                    }
+                    match agy {
+                        Ok(Some(buckets)) => {
+                            track_google_sign_in(integrations::google::observe_agy_signed_in);
+                            display_buckets.extend(buckets.iter().cloned());
+                            live_buckets.extend(buckets);
                         }
-                        Err(message) => {
-                            provider_errors.push(UsageProviderError {
-                                provider,
-                                source: Default::default(),
-                                kind: ProviderErrorKind::Server,
-                                message,
-                            });
-                            append_cached_buckets(&mut display_buckets, provider);
-                        }
+                        Ok(None) => track_google_sign_in(integrations::google::clear_agy_sign_in),
+                        Err(message) => failed.push((message, true)),
+                    }
+                    // A failed read serves that sign-in's last stored buckets.
+                    for (message, agy) in failed {
+                        provider_errors.push(UsageProviderError {
+                            provider,
+                            source: Default::default(),
+                            kind: ProviderErrorKind::Server,
+                            message,
+                        });
+                        append_cached_google_buckets(&mut display_buckets, agy);
                     }
                 }
             }

@@ -112,7 +112,7 @@ function GoogleSignInWarning({
   const label = signIn.busy ? "Signing in…" : `Sign-in ${left}`;
   const detail = signIn.busy
     ? "Finish signing in to Google in your browser."
-    : `Google sign-in ends in ${left}, ${when}. Click to sign in again.`;
+    : `Pi's Google sign-in ends in ${left}, ${when}. Click to sign in again.`;
 
   return (
     <button

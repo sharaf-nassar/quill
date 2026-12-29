@@ -1481,6 +1481,90 @@ pub async fn fetch_google_ai_ultra_usage() -> Result<Option<UsageBucket>, String
         .ok_or_else(|| "Google AI Ultra usage API returned no allowance reading".to_string())
 }
 
+// --- Google usage (agy CLI sign-in) ---
+
+/// agy reports a 5-hour and a weekly limit for each model group. Each becomes
+/// one `google` bucket labelled `<group> · <window>`, keyed with the agy
+/// prefix so it stays apart from the allowance read through Pi.
+// @lat: [[features#Features#Live Usage View#Google AI Ultra Allowance#agy quota]]
+pub(crate) fn parse_agy_usage(data: &serde_json::Value) -> Vec<UsageBucket> {
+    let list = |value: &serde_json::Value, field: &str| {
+        value
+            .get(field)
+            .and_then(|items| items.as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let text = |value: &serde_json::Value, field: &str| {
+        value
+            .get(field)
+            .and_then(|text| text.as_str())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    };
+    let mut buckets = Vec::new();
+    let groups = data
+        .pointer("/command/data")
+        .map(|data| list(data, "groups"));
+    for group in groups.unwrap_or_default() {
+        let Some(group_name) = text(&group, "name") else {
+            continue;
+        };
+        for bucket in list(&group, "buckets") {
+            let Some(id) = text(&bucket, "id") else {
+                continue;
+            };
+            let resets_at = bucket.get("reset_time").and_then(parse_resets_at);
+            // A serializer that drops zeros leaves a spent limit dated but
+            // without its fraction, as the allowance read through Pi does.
+            let remaining = match bucket.get("remaining_fraction") {
+                Some(value) => match value.as_f64().filter(|value| value.is_finite()) {
+                    Some(remaining) => remaining,
+                    None => continue,
+                },
+                None if resets_at.is_some() => 0.0,
+                None => continue,
+            };
+            // Shorter window first, in the labels the other providers use.
+            let (window, sort_order) = match text(&bucket, "window").as_deref() {
+                Some("5h") => ("5 hours".to_string(), 0),
+                Some("weekly") => ("7 days".to_string(), 1),
+                Some(other) => (other.to_string(), 2),
+                None => (id.clone(), 2),
+            };
+            buckets.push(UsageBucket {
+                provider: IntegrationProvider::Google,
+                key: format!(
+                    "{}{}",
+                    crate::integrations::google::AGY_BUCKET_PREFIX,
+                    id.replace('-', "_")
+                ),
+                label: format!("{group_name} · {window}"),
+                utilization: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0),
+                resets_at,
+                sort_order,
+                source: Default::default(),
+                account_id: None,
+                account_label: None,
+            });
+        }
+    }
+    buckets
+}
+
+/// `Ok(None)` when agy is not installed or not signed in.
+pub async fn fetch_agy_usage() -> Result<Option<Vec<UsageBucket>>, String> {
+    let Some(report) = crate::integrations::google::agy_usage().await? else {
+        return Ok(None);
+    };
+    let buckets = parse_agy_usage(&report);
+    if buckets.is_empty() {
+        return Err("agy usage returned no quota reading".to_string());
+    }
+    Ok(Some(buckets))
+}
+
 // --- MiniMax usage ---
 
 #[derive(Debug, Deserialize)]

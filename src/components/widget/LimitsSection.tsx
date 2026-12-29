@@ -928,17 +928,15 @@ interface GoogleSignInControl {
 }
 
 /**
- * The Google row's end-of-line readout doubles as the sign-in key: hovering or
- * focusing it shows when Pi's sign-in lapses and offers a new one. Only a new
+ * The key at the end of Google's Pi line: hovering or focusing it shows when
+ * Pi's sign-in lapses and offers a new one. Resets sit under their meters. Only a new
  * browser consent extends the sign-in, so that is what the key starts.
  */
 // @lat: [[frontend#Frontend#Components#Widget Limits Band#Google Sign-in Key]]
 function GoogleSignInKey({
-  row,
   control,
   nowMs,
 }: {
-  row: LimitsRow;
   control: GoogleSignInControl;
   nowMs: number;
 }) {
@@ -1033,21 +1031,21 @@ function GoogleSignInKey({
         ref={triggerRef}
         type="button"
         className="wg-limits-reset wg-signin-key"
-        data-severity={row.resetSeverity}
+        data-severity={urgent ? "caution" : "nominal"}
         aria-expanded={open}
         aria-controls={open ? popId : undefined}
-        aria-label={`Google sign-in. ${sentence}`}
+        aria-label={`Pi's Google sign-in. ${sentence}`}
         onFocus={(event) => {
           if (!rootRef.current?.contains(event.relatedTarget)) setOpen(true);
         }}
         onClick={() => setOpen(true)}
       >
-        {row.resetText ?? "—"}
+        Sign-in
       </button>
       {open && (
-        <span className="wg-signin-pop" id={popId} role="group" aria-label="Google sign-in">
+        <span className="wg-signin-pop" id={popId} role="group" aria-label="Pi's Google sign-in">
           <span className="wg-signin-head">
-            <span className="wg-signin-eyebrow">Google sign-in</span>
+            <span className="wg-signin-eyebrow">Pi sign-in</span>
             {figure ? (
               <span className="wg-signin-figure" data-urgent={urgent || undefined}>
                 {figure}
@@ -1089,6 +1087,160 @@ function GoogleSignInKey({
   );
 }
 
+/** One agy model group: its 5-hour and weekly limits. */
+interface AgyGroup {
+  /** As agy names it. */
+  name: string;
+  cells: LimitCell[];
+  /** Windows kept off the line and read from the group's tooltip. */
+  folded: LimitCell[];
+}
+
+/**
+ * agy reports each model group's limits under one sign-in, so they share one
+ * line: Google's own models first with both windows, then the third-party
+ * group, which shows only its weekly window so Gemini gets two thirds of the
+ * line. Cells take the compact window names.
+ */
+function agyGroups(cells: LimitCell[]): AgyGroup[] {
+  const thirdParty = (group: AgyGroup) =>
+    Number(group.cells[0].key.startsWith("agy_3p_"));
+  const groups = new Map<string, AgyGroup>();
+  for (const cell of cells) {
+    // agy labels read `<model group> · <window>`.
+    const name = cell.fullLabel.split("·")[0].trim();
+    const kind = limitWindowKind(cell.key);
+    const compact = {
+      ...cell,
+      shortLabel:
+        kind === "five-hour" ? "5H" : kind === "seven-day" ? "7D" : cell.shortLabel,
+    };
+    const group = groups.get(name);
+    if (group) group.cells.push(compact);
+    else groups.set(name, { name, cells: [compact], folded: [] });
+  }
+  return [...groups.values()]
+    .sort(
+      (left, right) =>
+        thirdParty(left) - thirdParty(right) || left.name.localeCompare(right.name),
+    )
+    .map((group) => {
+      const weekly = group.cells.filter(
+        (cell) => limitWindowKind(cell.key) === "seven-day",
+      );
+      if (!thirdParty(group) || weekly.length === 0) return group;
+      return {
+        ...group,
+        cells: weekly,
+        folded: group.cells.filter((cell) => !weekly.includes(cell)),
+      };
+    });
+}
+
+/** A folded window in words, for the group's tooltip: `5 hours: 3% used, resets in 4h 29m`. */
+function foldedWindowText(cell: LimitCell): string {
+  const window = cell.fullLabel.split("·").pop()?.trim() ?? cell.shortLabel;
+  const reset =
+    cell.remainingMs !== null && cell.remainingMs > 0
+      ? `, resets in ${formatCountdown(cell.remainingMs)}`
+      : "";
+  return `${window}: ${cell.percent}% used${reset}`;
+}
+
+/**
+ * Google is fed by two sign-ins with separate quotas, Pi's and the agy CLI's.
+ * Each gets one line under the one provider name.
+ */
+// @lat: [[frontend#Frontend#Components#Widget Limits Band#Google Sign-in Lines]]
+function GoogleRows({
+  row,
+  googleSignIn,
+  nowMs,
+}: {
+  row: LimitsRow;
+  googleSignIn: GoogleSignInControl;
+  nowMs: number;
+}) {
+  const pi = row.cells.filter((cell) => !cell.key.startsWith("agy_"));
+  const groups = agyGroups(row.cells.filter((cell) => cell.key.startsWith("agy_")));
+  const lines = [
+    { via: "Pi", cells: pi, source: "Google AI Ultra allowance, read through Pi's sign-in" },
+    {
+      via: "agy",
+      cells: groups.flatMap((group) => group.cells),
+      source: "Read from the agy CLI's sign-in",
+    },
+  ].filter((line) => line.cells.length > 0);
+
+  // Resets sit under the meters, as on the pooled provider rows.
+  return lines.map((line, index) => {
+    return (
+      <div
+        className="wg-limits-row"
+        data-source="direct"
+        data-continued={index > 0 ? "true" : undefined}
+        key={line.via}
+      >
+        <span className="wg-limits-swatch" data-provider="google" aria-hidden="true" />
+        <span className="wg-limits-identity">
+          {index === 0 && <span className="wg-limits-name">GOOGLE</span>}
+          <span className="wg-limits-via" title={line.source}>
+            {line.via}
+          </span>
+        </span>
+        {line.via === "Pi" ? (
+          <WindowCells
+            cells={line.cells}
+            ownerLabel="Google Pi"
+            resetReadouts={cpaResetReadouts(line.cells)}
+          />
+        ) : (
+          <div
+            className="wg-limits-groups"
+            // One column per meter. A group that folds a window is the
+            // lesser readout: its meters
+            // are 2fr to the others' 5fr, a sixth of the line beside Gemini's
+            // two.
+            style={{
+              gridTemplateColumns: groups
+                .flatMap((group) =>
+                  group.cells.map(() => `minmax(0, ${group.folded.length > 0 ? 2 : 5}fr)`),
+                )
+                .join(" "),
+            }}
+          >
+            {groups.map((group) => {
+              const tip = group.folded.map(foldedWindowText).join(" · ");
+              return (
+                <div
+                  className={`wg-limits-group${tip ? " wg-row-datum" : ""}`}
+                  style={{ gridColumn: `span ${group.cells.length}` }}
+                  role="group"
+                  aria-label={tip ? `${group.name}. ${tip}` : group.name}
+                  data-tooltip={tip || undefined}
+                  tabIndex={tip ? 0 : undefined}
+                  key={group.name}
+                >
+                  <span className="wg-limits-group-name">
+                    {group.name.replace(/\s+models$/i, "").replace(/\s+and\s+/gi, "/")}
+                  </span>
+                  <WindowCells
+                    cells={group.cells}
+                    ownerLabel="Google agy"
+                    // The folded group is the lesser readout: no countdown.
+                    resetReadouts={tip ? [] : cpaResetReadouts(group.cells)}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {line.via === "Pi" && <GoogleSignInKey control={googleSignIn} nowMs={nowMs} />}
+      </div>
+    );
+  });
+}
+
 function DirectRow({
   row,
   onRequestReset,
@@ -1101,6 +1253,9 @@ function DirectRow({
   nowMs: number;
 }) {
   const name = providerLabel(row.provider);
+  if (row.provider === "google" && row.state === "ready") {
+    return <GoogleRows row={row} googleSignIn={googleSignIn} nowMs={nowMs} />;
+  }
   return (
     <div className="wg-limits-row" data-source="direct">
       <span
@@ -1147,13 +1302,9 @@ function DirectRow({
         </span>
       )}
 
-      {row.provider === "google" && row.state === "ready" ? (
-        <GoogleSignInKey row={row} control={googleSignIn} nowMs={nowMs} />
-      ) : (
-        <span className="wg-limits-reset" data-severity={row.resetSeverity}>
-          {row.resetText}
-        </span>
-      )}
+      <span className="wg-limits-reset" data-severity={row.resetSeverity}>
+        {row.resetText}
+      </span>
     </div>
   );
 }

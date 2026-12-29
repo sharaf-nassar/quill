@@ -24,21 +24,31 @@ A provider with no live buckets still gets a row stating why: `SETUP` in amber w
 
 ### Google AI Ultra Allowance
 
-The Google provider tracks the monthly Gemini allowance of a Google AI Ultra plan, signed in and read through Pi's CLI.
+The Google provider tracks a Google subscription through the sign-ins other tools hold: the AI Ultra monthly allowance through Pi's CLI, and the agy CLI's own quota.
 
-Google approves this plan's sign-in per app, and Quill has no approved client, so [[src-tauri/src/integrations/google.rs]] is a service provider backed by Pi: it is detected when the Pi CLI resolves, installs nothing, and does not need Quill's Pi integration enabled. Its status persists under `integration.provider.google.v1`, beside Pi's key, so the legacy provider list stays readable by older builds.
+Google approves this plan's sign-in per app, and Quill has no approved client, so [[src-tauri/src/integrations/google.rs]] is a service provider backed by those tools: it is detected when the Pi or the agy CLI resolves, installs nothing, and does not need Quill's Pi integration enabled. The two sign-ins are independent and have separate quotas; either or both may be present, and their buckets share the `google` provider as described in [[features#Features#Live Usage View#Google AI Ultra Allowance#agy quota]]. Its status persists under `integration.provider.google.v1`, beside Pi's key, so the legacy provider list stays readable by older builds.
 
 While Google is enabled, each usage poll asks Pi for a short-lived `google-ai-ultra` bearer and reads `GET generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota`. [[src-tauri/src/fetcher.rs#parse_google_ai_ultra_usage]] turns `remainingPercentage` and `resetTime` into one `google` bucket, `google_ai_ultra_month`, with utilization `100 - remaining`. The allowance is one pool shared by every plan model and every connected app, so the response's per-model `modelUsages` shares are not shown. Proto3 JSON omits zeros: a dated body without a percentage is a spent allowance, and an empty body is a failed read.
 
-A failed read serves the last stored bucket under the cached sync state. The read runs beside a configured CPA connection, because CPA has no source for this plan. It has no failure cooldown. The polls also keep Pi's hourly access token fresh; nothing extends the 7-day sign-in except signing in again.
+A failed read serves that sign-in's last stored buckets under the cached sync state. The read runs beside a configured CPA connection, because CPA has no source for this plan. It has no failure cooldown. The polls also keep Pi's hourly access token fresh; nothing extends the 7-day sign-in except signing in again.
 
 Readings enter `usage_snapshots` like any live bucket. The tray indicator has no slot for a monthly window and shows nothing for Google. The row uses the violet shared by additional provider families.
 
+#### agy quota
+
+When the agy CLI is installed and signed in, each poll also reads agy's own quota report and files it under Google beside the allowance read through Pi.
+
+[[src-tauri/src/integrations/google.rs#agy_usage]] first runs `agy login --status`, agy's documented probe that exits 0 only when signed in, and then `agy usage --json`. Both run with `--log-file` pointed at the null device, because agy otherwise writes a log file per run and repoints its `cli.log` link. Quill reads no agy credential and has no agy sign-in of its own: the user runs `agy login`. A sign-in or sign-out made in agy shows at the next poll; only Pi's credential file is watched.
+
+agy reports model groups (`Gemini Models`, `Claude and GPT models`), each with a 5-hour and a weekly limit. [[src-tauri/src/fetcher.rs#parse_agy_usage]] turns each into one `google` bucket: the key is agy's bucket id behind an `agy_` prefix (`agy_gemini_5h`, `agy_3p_weekly`), the label is `<group> · 5 hours` or `<group> · 7 days`, and utilization is `1 - remaining_fraction` as a percent. The prefix is how every reader tells the two sign-ins apart: a Google bucket without it came through Pi. A dated bucket without a fraction is read as spent, by the same rule as the Pi allowance; that case has not been seen from agy. A report with no usable bucket is a failed read.
+
+`integration.google.agy_signed_in.v1` is set while the last poll found agy signed in and deleted otherwise, including when the provider is disabled. It is agy's counterpart of Pi's sign-in record for the cold-cache rule below.
+
 #### Signed out
 
-When Pi holds no Google sign-in, the widget shows nothing for the enabled provider and the Settings window carries the warning.
+When neither Pi nor agy holds a Google sign-in, the widget shows nothing for the enabled provider and the Settings window carries the warning.
 
-Pi cannot produce a token when the plan was never connected, was signed out in Pi, or is past Google's 7-day limit. The poll then sets `UsageData.google_signed_out`, clears the tracked sign-in, and reports no bucket and no provider error: this is a setting to finish, not a failed read, so the Limits band has no Google row and its sync control is unaffected. A cold-cache read also withholds the stored Google bucket while no sign-in is tracked, so a number from an ended sign-in cannot reappear after a restart. The Integrations tab reads the flag and marks the Google provider in amber, as described in [[frontend#Frontend#Components#Integration and context settings]].
+Pi cannot produce a token when the plan was never connected, was signed out in Pi, or is past Google's 7-day limit; agy counts as signed out when it is missing or its status probe fails. A source that is signed out contributes no bucket and no provider error, and Pi's tracked sign-in is cleared. When both are out the poll sets `UsageData.google_signed_out`: this is a setting to finish, not a failed read, so the Limits band has no Google row and its sync control is unaffected. A cold-cache read serves each sign-in's stored buckets only while that sign-in is tracked, so a number from an ended sign-in cannot reappear after a restart. The Integrations tab reads the flag and marks the Google provider in amber, as described in [[frontend#Frontend#Components#Integration and context settings]].
 
 [[src-tauri/src/integrations/google.rs#watch_pi_credentials]] watches Pi's `auth.json` for change events, without reading it, so a sign-in or sign-out made in Pi reaches the widget in about a second instead of at the next poll. [[src-tauri/src/lib.rs#watch_google_sign_in]] debounces the events, refreshes usage only while Google is enabled, and discards the events its own read can cause when Pi refreshes a token. The watch starts once at launch and is skipped when Pi's config directory cannot be resolved.
 

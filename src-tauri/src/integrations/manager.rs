@@ -310,7 +310,10 @@ pub fn confirm_disable(
         }
         // The Google sign-in belongs to Pi, so disabling leaves it in place
         // and only forgets when Quill saw it start.
-        IntegrationProvider::Google => google::clear_sign_in(&storage)?,
+        IntegrationProvider::Google => {
+            google::clear_sign_in(&storage)?;
+            google::clear_agy_sign_in(&storage)?;
+        }
         IntegrationProvider::MiniMax => {
             minimax::delete_api_key(&storage)?;
         }

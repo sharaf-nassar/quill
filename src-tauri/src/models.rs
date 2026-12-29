@@ -528,8 +528,8 @@ pub struct UsageData {
     /// Present while the Google provider is enabled and a sign-in is tracked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub google_sign_in: Option<GoogleSignIn>,
-    /// The last live read found the Google provider enabled but Pi holding no
-    /// sign-in for it. The widget then shows no Google row; Settings warns.
+    /// The last live read found the Google provider enabled but neither Pi nor
+    /// agy holding a sign-in. The widget then shows no Google row; Settings warns.
     pub google_signed_out: bool,
     pub error: Option<String>,
 }

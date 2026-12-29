@@ -16,10 +16,13 @@ static SIGN_IN_CANCEL: Mutex<Option<oneshot::Sender<()>>> = Mutex::new(None);
 
 // @lat: [[features#Features#Live Usage View#Google AI Ultra Allowance]]
 pub fn detect() -> Result<ProviderStatus, String> {
-    // Google has no CLI of its own: Google approves sign-in per app, so the
-    // plan is signed in and read through Pi's CLI.
-    let (cli_path, attempts) = crate::config::resolve_command_path_with_attempts("pi");
-    let detected = cli_path.is_some();
+    // Google approves sign-in per app and Quill has no approved client, so
+    // usage is read through the sign-ins Pi and the agy CLI hold. Either one
+    // is enough.
+    let (pi_path, mut attempts) = crate::config::resolve_command_path_with_attempts("pi");
+    let (agy_path, agy_attempts) = crate::config::resolve_command_path_with_attempts("agy");
+    attempts.extend(agy_attempts);
+    let detected = pi_path.is_some() || agy_path.is_some();
     Ok(ProviderStatus {
         provider: IntegrationProvider::Google,
         detected_cli: detected,
@@ -78,6 +81,83 @@ pub(crate) fn observe_signed_in(storage: &Storage) -> Result<(), String> {
 
 pub(crate) fn clear_sign_in(storage: &Storage) -> Result<(), String> {
     storage.delete_setting(SIGN_IN_KEY)
+}
+
+/// Bucket keys read from the agy CLI carry this prefix. Every other Google
+/// bucket is read through Pi.
+pub(crate) const AGY_BUCKET_PREFIX: &str = "agy_";
+
+/// Set while the last poll found agy signed in, so a restart knows whether
+/// the stored agy buckets still belong to a live sign-in.
+const AGY_SIGNED_IN_KEY: &str = "integration.google.agy_signed_in.v1";
+
+pub(crate) fn agy_signed_in(storage: &Storage) -> bool {
+    matches!(storage.get_setting(AGY_SIGNED_IN_KEY), Ok(Some(_)))
+}
+
+pub(crate) fn observe_agy_signed_in(storage: &Storage) -> Result<(), String> {
+    if agy_signed_in(storage) {
+        return Ok(());
+    }
+    storage.set_setting(AGY_SIGNED_IN_KEY, "1")
+}
+
+pub(crate) fn clear_agy_sign_in(storage: &Storage) -> Result<(), String> {
+    storage.delete_setting(AGY_SIGNED_IN_KEY)
+}
+
+/// The agy CLI's own quota report, as the JSON it prints. `Ok(None)` when agy
+/// is not installed or not signed in.
+// @lat: [[features#Features#Live Usage View#Google AI Ultra Allowance#agy quota]]
+pub(crate) async fn agy_usage() -> Result<Option<serde_json::Value>, String> {
+    let Some(cli_path) = crate::config::resolve_command_path("agy") else {
+        return Ok(None);
+    };
+    // agy documents this probe: it exits 0 only when signed in. Asking a
+    // signed-out agy for usage on every poll is not known to stay silent.
+    if !run_agy(&cli_path, &["login", "--status"])
+        .await?
+        .status
+        .success()
+    {
+        return Ok(None);
+    }
+    let output = run_agy(&cli_path, &["usage", "--json"]).await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let reason = stderr.lines().map(str::trim).rfind(|line| !line.is_empty());
+        return Err(match reason {
+            Some(reason) => format!("agy usage failed: {reason:.300}"),
+            None => "agy usage failed.".to_string(),
+        });
+    }
+    serde_json::from_slice(&output.stdout)
+        .map(Some)
+        .map_err(|error| format!("agy usage returned unreadable output: {error}"))
+}
+
+async fn run_agy(cli_path: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    let mut command = tokio::process::Command::from(crate::config::external_command(cli_path));
+    command
+        // Otherwise every poll leaves a file in agy's log directory and
+        // repoints the `cli.log` link the user reads.
+        .args([
+            "--log-file",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        ])
+        .args(args)
+        .env("PATH", crate::config::path_for_resolved_command(cli_path))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = command
+        .spawn()
+        .map_err(|error| format!("Failed to run agy: {error}"))?;
+    tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output())
+        .await
+        .map_err(|_| "agy timed out".to_string())?
+        .map_err(|error| format!("agy failed: {error}"))
 }
 
 // @lat: [[features#Features#Live Usage View#Google AI Ultra Allowance#Sign-in expiry]]
