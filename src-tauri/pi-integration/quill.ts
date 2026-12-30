@@ -106,7 +106,7 @@ const TOOLS = [
     name: "quill_fetch_and_index",
     label: "Fetch and index Quill context",
     description:
-      "Index public HTTP(S) text instead of downloading and reading a large file. Use quill_search_context for focused excerpts.",
+      "Use first for plain public HTTP(S) text. Search the returned source_ref (indexed.source_ref on a fresh fetch) with quill_search_context. Keep GitHub, media, PDFs and authenticated requests on their native tools.",
     endpoint: "fetch",
     timeoutMs: () => FETCH_TIMEOUT_MS,
     parameters: objectSchema(
@@ -619,8 +619,13 @@ function isTextUrl(value) {
   const textFormat = /^(?:html?|md|txt|text|json|xml|csv|ya?ml)$/i;
   const format = url.searchParams.get("format");
   if (format && !textFormat.test(format)) return false;
-  const file = decodeURIComponent(url.pathname).split("/").at(-1);
-  return !file.includes(".") || textFormat.test(file.split(".").at(-1));
+  try {
+    const file = decodeURIComponent(url.pathname).split("/").at(-1);
+    return !file.includes(".") || textFormat.test(file.split(".").at(-1));
+  } catch (error) {
+    if (error instanceof URIError) return false;
+    throw error;
+  }
 }
 
 function fetchUrls(toolName, input) {
@@ -710,30 +715,47 @@ function postRoutingTelemetry(config, event, ctx, returnedBytes) {
 }
 
 function fetchRetryKey(ctx, url) {
-  return stableId("fetch", ctx.sessionManager.getSessionId(), url);
+  // Fragments never reach the origin. Keep the path and query byte-for-byte.
+  return stableId("fetch", ctx.sessionManager.getSessionId(), url.split("#", 1)[0]);
 }
 
 function routeToolCall(pi, config, event, ctx, nativeRetries) {
   const urls = fetchUrls(event.toolName, event.input);
   if (!urls?.length || !urls.every(isTextUrl)) return;
-  if (
-    nativeRetries.size &&
-    urls.some((url) => nativeRetries.delete(fetchRetryKey(ctx, url)))
-  )
-    return;
   const active = pi.getActiveTools?.();
   if (
     !active?.includes("quill_fetch_and_index") ||
     !active.includes("quill_search_context")
   )
     return;
+
+  // Pi can only allow or block the whole call. Never spend a retry on a block.
+  const requests = new Map();
+  for (const url of urls) {
+    const key = fetchRetryKey(ctx, url);
+    if (!requests.has(key)) requests.set(key, url);
+  }
+  const index = [];
+  const retry = [];
+  for (const [key, url] of requests) {
+    if (nativeRetries.has(key)) retry.push(url);
+    else index.push(url);
+  }
+  if (!index.length) {
+    for (const key of requests.keys()) nativeRetries.delete(key);
+    return;
+  }
   const reason = [
-    "Use Quill to index public text without dumping it into the conversation:",
-    ...urls.map((url) => `quill_fetch_and_index(url=${JSON.stringify(url)})`),
+    "Index these public text URLs with Quill:",
+    ...index.map((url) => `quill_fetch_and_index(url=${JSON.stringify(url)})`),
     "Use quill_search_context to retrieve focused excerpts.",
-  ].join("\n");
-  postRoutingTelemetry(config, event, ctx, Buffer.byteLength(reason));
-  return { block: true, reason };
+  ];
+  if (retry.length) {
+    reason.push(`Retry separately with the native reader: ${JSON.stringify(retry)}`);
+  }
+  const message = reason.join("\n");
+  postRoutingTelemetry(config, event, ctx, Buffer.byteLength(message));
+  return { block: true, reason: message };
 }
 
 async function consumeTelemetryResponse(config, response, label) {
@@ -1272,6 +1294,17 @@ function configureExtension(pi, config) {
           description: tool.description,
           parameters: tool.parameters,
           async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+            let retryKey;
+            if (tool.endpoint === "fetch" && isTextUrl(params.url)) {
+              try {
+                retryKey = fetchRetryKey(ctx, params.url);
+              } catch (cause) {
+                writeLog(
+                  config,
+                  new QuillExtensionError("Missing fetch retry identity", { cause }),
+                );
+              }
+            }
             try {
               if (tool.kind === "history") {
                 return success(
@@ -1298,22 +1331,14 @@ function configureExtension(pi, config) {
                 },
                 tool.timeoutMs ? tool.timeoutMs(params) : TOOL_TIMEOUT_MS,
               );
+              if (retryKey) nativeRetries.delete(retryKey);
               return success(data);
             } catch (error) {
-              // Allow one native retry per failed URL without retaining URLs or probing Quill.
-              if (tool.endpoint === "fetch") {
-                try {
-                  nativeRetries.add(fetchRetryKey(ctx, params.url));
-                  if (nativeRetries.size > 32)
-                    nativeRetries.delete(nativeRetries.values().next().value);
-                } catch (cause) {
-                  writeLog(
-                    config,
-                    new QuillExtensionError("Missing fetch retry identity", {
-                      cause,
-                    }),
-                  );
-                }
+              if (retryKey && !signal?.aborted && error?.name !== "AbortError") {
+                nativeRetries.delete(retryKey);
+                nativeRetries.add(retryKey);
+                if (nativeRetries.size > 32)
+                  nativeRetries.delete(nativeRetries.values().next().value);
               }
               return unavailable(error);
             }

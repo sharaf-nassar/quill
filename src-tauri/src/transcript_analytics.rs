@@ -5940,6 +5940,88 @@ mod tests {
         clear_env();
     }
 
+    // @lat: [[pi-model-usage-tests#Pi Model Usage Test Specs#Sub-Agent Tracking Ownership]]
+    #[test]
+    #[serial]
+    fn pi_subagent_tracking_commits_under_the_parent_root() {
+        const PARENT: &str = "01a18fc2-9669-74d5-a1fd-4b295c8cf28b";
+        const CHILD: &str = "01a19ffd-00cc-7470-8511-f21b42bb4f1d";
+        clear_env();
+        let data_dir = TempDir::new().expect("tempdir");
+        let storage = init_storage_in(&data_dir);
+        let transcripts = TempDir::new().expect("tempdir");
+        let run_dir = transcripts
+            .path()
+            .join(format!("2026-08-18T02-00-00-000Z_{PARENT}/a6fe884e/run-0"));
+        std::fs::create_dir_all(&run_dir).expect("create child run directory");
+        let lines = vec![
+            json!({
+                "type": "session",
+                "version": 3,
+                "id": CHILD,
+                "timestamp": "2026-08-18T02:00:10.000Z",
+                "cwd": "/work/quill"
+            })
+            .to_string(),
+            pi_start_line(
+                "child-start",
+                None,
+                CHILD,
+                "process-child",
+                1,
+                "2026-08-18T02:00:11.000Z",
+            ),
+        ];
+        let mut source = pi_source_for(&run_dir, CHILD, &lines);
+        let path = run_dir.join("session.jsonl");
+        std::fs::rename(&source.canonical_path, &path).expect("use the child layout");
+        source.filesystem_path.clone_from(&path);
+        source.canonical_path = path;
+        let root = ProviderSourceRoot {
+            provider: IntegrationProvider::Pi,
+            source_root_key: source_root_key(IntegrationProvider::Pi),
+            resolved_root_path: transcripts.path().to_path_buf(),
+            canonical_root_path: Some(transcripts.path().to_path_buf()),
+            outcome: ProviderRootEnumerationOutcome::Complete,
+            sources: vec![source],
+        };
+        // The second pass proves the commit settled instead of retrying.
+        for expected_replacements in [1, 0] {
+            let summary = run_transcript_analytics_reconciliation(
+                &storage,
+                TEST_HOSTNAME,
+                std::slice::from_ref(&root),
+            )
+            .expect("reconcile Pi root");
+            assert_eq!(
+                (summary.replaced_sources, summary.failed_sources),
+                (expected_replacements, 0)
+            );
+        }
+
+        let conn = rusqlite::Connection::open(storage.database_path()).expect("open storage");
+        let sessions = conn
+            .query_row(
+                "SELECT s.analytics_session_id, s.chain_id, r.session_id, l.session_id
+                 FROM transcript_analytics_sources AS s
+                 JOIN pi_event_receipts AS r ON r.source_key = s.source_key
+                 JOIN pi_session_lifecycle AS l ON l.source_key = s.source_key
+                 WHERE s.processing_status = 'ok'",
+                [],
+                |row| {
+                    Ok([
+                        row.get::<_, String>(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ])
+                },
+            )
+            .expect("committed child evidence");
+        assert_eq!(sessions, [PARENT, CHILD, CHILD, CHILD]);
+        clear_env();
+    }
+
     fn first_generation(storage: &Storage) -> i64 {
         storage
             .begin_transcript_analytics_generation(

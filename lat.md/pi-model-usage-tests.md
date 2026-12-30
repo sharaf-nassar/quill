@@ -148,6 +148,12 @@ Pi's fork and clone copy the parent's entries, `quill-tracking` included, under 
 
 A file whose tracking cannot decode still fails, but as a content-deterministic failure: the registry records its fingerprint, so the next pass classifies the unchanged file as an unchanged failure instead of re-reading and re-logging it every sweep.
 
+## Sub-Agent Tracking Ownership
+
+A pi-subagents child with its own `quill-tracking` entries commits under its parent's analytics root while its receipts and lifecycle keep the child's session id.
+
+The ownership check compares tracking evidence with the source session, not the resolved root. Comparing it with the root rejects every tracked child, and because commit failures stay retryable, each recovery pass then reparses all of them. `transcript_analytics::tests::pi_subagent_tracking_commits_under_the_parent_root` pins the stored identities and that a second pass replaces nothing.
+
 ## Forked Session Usage And Upgrade Replay
 
 Migration 54 clears only unsuppressed Pi transcript freshness fields. The retained worker replays newest sources first, preserving last-good evidence until a replacement commits.

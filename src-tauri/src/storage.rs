@@ -6264,13 +6264,15 @@ impl Storage {
                 .all(|r| r.provider == source.provider && r.source_key == source.source_key)
             && snapshot.pi_evidence.as_ref().is_none_or(|evidence| {
                 source.provider == IntegrationProvider::Pi
+                    // Tracking stays keyed by the session that emitted it; a
+                    // sub-agent's analytics root is its parent's session.
                     && evidence.receipts.iter().all(|row| {
                         row.source_key == source.source_key
-                            && row.session_id == source.analytics_session_id
+                            && row.session_id == source.source_session_id
                     })
                     && evidence.lifecycle.as_ref().is_none_or(|row| {
                         row.source_key == source.source_key
-                            && row.session_id == source.analytics_session_id
+                            && row.session_id == source.source_session_id
                     })
             });
         if !owned_ok {

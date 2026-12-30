@@ -141,11 +141,15 @@ Every authenticated telemetry request carries the managed reporter's normalized 
 
 Pi redirects plain public HTTP(S) text fetches and simple `curl` or `wget` stdout dumps only when Quill fetch and search are active.
 
-Authenticated, raw, answer, extraction, media, GitHub, PDF, local, mixed, and otherwise specialized requests pass through. File downloads and subsequent reads are unrestricted and create no path markers. A failed Quill fetch permits one native retry for that URL in the same session. Only the last 32 outstanding retry hashes are retained.
+Authenticated, raw, answer, extraction, media, GitHub, PDF, local, mixed, and otherwise specialized requests pass through. File downloads and subsequent reads are unrestricted and create no path markers. The tool time budget fixture also exercises a native retry after a rejected fetch.
+
+Manual checks: failed public text fetches permit one retry per session and URL, excluding cancellations. Fragments do not distinguish retries, but queries do. Successful indexing clears stale retries. Malformed percent escapes in paths pass through.
 
 ## Ready URL rewrites
 
-Every blocked URL has a nonempty reason with an exact `quill_fetch_and_index(url=...)` call and no generated shell command. `fetch_content` preserves its single `url` or every entry in `urls`.
+Every block suggests an exact `quill_fetch_and_index(url=...)` call per distinct fresh URL and no generated shell command.
+
+Manual batch check: fail one URL and mix it with a new one. The block should list the retry separately. Fail the second URL too and verify the batch proceeds once, consuming both retries.
 
 ## Routing feature gate
 
